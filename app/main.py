@@ -22,7 +22,7 @@ def on_startup():
 class ChatRequest(BaseModel):
     user_id: str = "demo_user"
     message: str
-    prompt_version: str = "v2_structured"
+    prompt_version: str = "v3_optimized"
 
 
 @app.get("/")

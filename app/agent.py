@@ -75,7 +75,7 @@ def build_context_block(memory: dict) -> str:
 def run_turn(
     user_id: str,
     user_message: str,
-    prompt_version: str = "v2_structured",
+    prompt_version: str = "v3_optimized",
     model_name: str = "gemini-3.5-flash-lite",
 ) -> dict:
     start = time.perf_counter()
