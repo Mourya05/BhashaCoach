@@ -1,3 +1,6 @@
+import os
+os.environ["BHASHACOACH_FORCE_SQLITE"] = "1"
+
 import json
 import statistics
 import uuid

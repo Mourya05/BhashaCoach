@@ -1,24 +1,41 @@
+import os
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from google.genai import types
 from pydantic import BaseModel
 
 from app.agent import client, run_turn
+from app.auth import (
+    supabase_login,
+    supabase_logout,
+    supabase_refresh_token,
+    supabase_resend_verification,
+    supabase_signup,
+    verify_access_token,
+)
 from app.db import (
     clear_chat_history,
+    close_db,
+    create_session,
     delete_session,
+    get_db_backend,
     get_memory_snapshot,
+    get_session,
+    get_session_messages,
     init_db,
-    register_or_login,
+    list_sessions,
+    ping_db,
     resolve_mistake,
+    sync_supabase_user,
     update_preferences,
-    verify_session,
+    update_session_meta,
 )
 from app.guardrails import check_input_guardrail
+from app.tts import synthesize_speech_with_engine
 
 app = FastAPI(title="BhashaCoach API")
 
@@ -54,34 +71,93 @@ def on_startup():
     init_db()
 
 
-class AuthRequest(BaseModel):
-    user_id: str
-    pin: str
-    name: str = ""
-    language_pref: str = "hinglish"
-    goal: str = "interview_intro"
+@app.on_event("shutdown")
+def on_shutdown():
+    close_db()
+
+
+@app.get("/health")
+def health_check():
+    try:
+        backend = ping_db()
+        return {"status": "ok", "db_backend": backend}
+    except Exception:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "db_backend": get_db_backend()},
+        )
+
+
+def _get_redirect_url(request: Request) -> str:
+    app_url = (os.getenv("APP_URL") or "").strip().rstrip("/")
+    if app_url:
+        return app_url
+    return str(request.base_url).rstrip("/")
+
+
+def _extract_bearer(authorization: Optional[str]) -> str:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header.")
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Empty Bearer token.")
+    return token
+
+
+async def get_current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    token = _extract_bearer(authorization)
+    user = await verify_access_token(token)
+    sync_supabase_user(user["id"], user.get("email", ""), user.get("name", ""))
+    return user
+
+
+class SignupRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ResendRequest(BaseModel):
+    email: str
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
 
 
 class PreferencesRequest(BaseModel):
-    user_id: str
     language_pref: Optional[str] = None
     goal: Optional[str] = None
+    voice_gender: Optional[str] = None
 
 
 class ChatRequest(BaseModel):
-    user_id: str = "demo_user"
     message: str
+    session_id: Optional[str] = None
+    topic: Optional[str] = None
     prompt_version: str = "v3_optimized"
 
 
-def _validate_session(x_session_token: Optional[str], expected_user_id: str, required: bool = True) -> None:
-    if not x_session_token:
-        if required:
-            raise HTTPException(status_code=401, detail="Missing X-Session-Token header.")
-        return
-    token_user = verify_session(x_session_token)
-    if not token_user or token_user != expected_user_id:
-        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+class CreateSessionRequest(BaseModel):
+    topic: str = "general"
+    language_pref: Optional[str] = None
+    title: Optional[str] = None
+
+
+class UpdateSessionRequest(BaseModel):
+    title: str
+
+
+class TTSRequest(BaseModel):
+    text: str
+    language_pref: Optional[str] = None
+    voice_gender: Optional[str] = None
+    speed: float = 1.0
 
 
 @app.get("/")
@@ -89,79 +165,194 @@ def serve_ui():
     return FileResponse(STATIC_DIR / "index.html")
 
 
-@app.post("/auth")
-def auth_endpoint(req: AuthRequest):
-    try:
-        return register_or_login(
-            user_id=req.user_id,
-            pin=req.pin,
-            name=req.name,
-            language_pref=req.language_pref,
-            goal=req.goal,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except PermissionError as e:
-        raise HTTPException(status_code=401, detail=str(e))
+@app.post("/auth/signup")
+async def signup_endpoint(req: SignupRequest, request: Request):
+    redirect_to = _get_redirect_url(request)
+    res = await supabase_signup(
+        email=req.email,
+        password=req.password,
+        name=req.name,
+        redirect_to=redirect_to,
+    )
+    if res.get("user", {}).get("id"):
+        sync_supabase_user(res["user"]["id"], res["user"]["email"], res["user"]["name"])
+    return res
 
 
-@app.post("/logout")
-def logout_endpoint(x_session_token: Optional[str] = Header(default=None)):
-    if x_session_token:
-        delete_session(x_session_token)
+@app.post("/auth/login")
+async def login_endpoint(req: LoginRequest):
+    res = await supabase_login(email=req.email, password=req.password)
+    user = res["user"]
+    sync_supabase_user(user["id"], user["email"], user["name"])
+    snapshot = get_memory_snapshot(user["id"])
+    return {
+        "access_token": res["access_token"],
+        "refresh_token": res["refresh_token"],
+        "user": user,
+        "snapshot": snapshot,
+    }
+
+
+@app.post("/auth/resend")
+async def resend_endpoint(req: ResendRequest, request: Request):
+    redirect_to = _get_redirect_url(request)
+    return await supabase_resend_verification(email=req.email, redirect_to=redirect_to)
+
+
+@app.post("/auth/refresh")
+async def refresh_endpoint(req: RefreshRequest):
+    return await supabase_refresh_token(refresh_token=req.refresh_token)
+
+
+@app.get("/auth/me")
+async def me_endpoint(current_user: dict = Depends(get_current_user)):
+    return {
+        "user": current_user,
+        "snapshot": get_memory_snapshot(current_user["id"]),
+    }
+
+
+@app.post("/auth/logout")
+async def logout_endpoint(authorization: Optional[str] = Header(default=None)):
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        await supabase_logout(token)
     return {"status": "logged_out"}
 
 
+@app.get("/profile")
+async def get_profile(current_user: dict = Depends(get_current_user)):
+    return get_memory_snapshot(current_user["id"])
+
+
 @app.get("/profile/{user_id}")
-def get_profile(user_id: str):
-    return get_memory_snapshot(user_id)
+async def get_profile_by_id(user_id: str, current_user: dict = Depends(get_current_user)):
+    if user_id != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    return get_memory_snapshot(current_user["id"])
 
 
 @app.post("/preferences")
-def preferences_endpoint(
+async def preferences_endpoint(
     req: PreferencesRequest,
-    x_session_token: Optional[str] = Header(default=None),
+    current_user: dict = Depends(get_current_user),
 ):
-    _validate_session(x_session_token, req.user_id, required=True)
     try:
         profile = update_preferences(
-            user_id=req.user_id,
+            user_id=current_user["id"],
             language_pref=req.language_pref,
             goal=req.goal,
+            voice_gender=req.voice_gender,
         )
         return {"status": "updated", "profile": profile}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/chat")
-def chat_endpoint(
-    req: ChatRequest,
-    x_session_token: Optional[str] = Header(default=None),
+@app.get("/sessions")
+async def list_sessions_endpoint(current_user: dict = Depends(get_current_user)):
+    return {"sessions": list_sessions(current_user["id"])}
+
+
+@app.post("/sessions")
+async def create_session_endpoint(
+    req: CreateSessionRequest,
+    current_user: dict = Depends(get_current_user),
 ):
-    _validate_session(x_session_token, req.user_id, required=False)
+    sess = create_session(
+        user_id=current_user["id"],
+        topic=req.topic,
+        language_pref=req.language_pref,
+        title=req.title,
+    )
+    return {"session": sess}
+
+
+@app.get("/sessions/{session_id}/messages")
+async def get_session_messages_endpoint(
+    session_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    sess = get_session(current_user["id"], session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+    messages = get_session_messages(current_user["id"], session_id)
+    return {"session": sess, "messages": messages}
+
+
+@app.patch("/sessions/{session_id}")
+async def update_session_endpoint(
+    session_id: str,
+    req: UpdateSessionRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    clean_title = (req.title or "").strip()
+    if not clean_title or len(clean_title) > 60:
+        raise HTTPException(status_code=400, detail="Title must be 1-60 characters.")
+    sess = get_session(current_user["id"], session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+    updated = update_session_meta(current_user["id"], session_id, title=clean_title, touch=False)
+    return {"session": updated}
+
+
+@app.delete("/sessions/{session_id}")
+async def delete_session_endpoint(
+    session_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    deleted = delete_session(current_user["id"], session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+    return {"status": "deleted", "session_id": session_id}
+
+
+def _resolve_or_create_session(user_id: str, session_id: Optional[str], topic: Optional[str]) -> dict:
+    if session_id:
+        sess = get_session(user_id, session_id)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
+        return sess
+    return create_session(user_id=user_id, topic=topic or "general")
+
+
+@app.post("/chat")
+async def chat_endpoint(
+    req: ChatRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    sess = _resolve_or_create_session(current_user["id"], req.session_id, req.topic)
     result = run_turn(
-        user_id=req.user_id,
+        user_id=current_user["id"],
         user_message=req.message,
         prompt_version=req.prompt_version,
+        session_id=sess["id"],
+        topic=req.topic,
     )
-    return result
+    updated_sess = get_session(current_user["id"], sess["id"]) or sess
+    return {
+        **result,
+        "session_id": sess["id"],
+        "session_title": updated_sess["title"],
+    }
 
 
 @app.post("/voice")
 async def voice_endpoint(
-    user_id: str = Form("demo_user"),
-    language_pref: str = Form("hinglish"),
     audio: UploadFile = File(...),
-    x_session_token: Optional[str] = Header(default=None),
+    language_pref: Optional[str] = Form(default=None),
+    session_id: Optional[str] = Form(default=None),
+    topic: Optional[str] = Form(default=None),
+    current_user: dict = Depends(get_current_user),
 ):
-    _validate_session(x_session_token, user_id, required=False)
+    sess = _resolve_or_create_session(current_user["id"], session_id, topic)
     audio_bytes = await audio.read()
     if not audio_bytes or len(audio_bytes) < 100:
         raise HTTPException(status_code=400, detail="Audio recording was empty. Please speak clearly and try again.")
 
+    snapshot = get_memory_snapshot(current_user["id"], session_id=sess["id"])
+    lang_key = (language_pref or snapshot["profile"].get("language_pref") or "hinglish").strip().lower()
     mime_type = audio.content_type or "audio/webm"
-    lang_key = (language_pref or "hinglish").strip().lower()
     transcribe_prompt = VOICE_TRANSCRIPTION_PROMPTS.get(lang_key, VOICE_TRANSCRIPTION_PROMPTS["hinglish"])
 
     try:
@@ -188,52 +379,65 @@ async def voice_endpoint(
             "word_count": len(guard["redirect_reply"].split()),
             "xp_earned": 0,
             "mistake_logged": False,
+            "session_id": sess["id"],
+            "session_title": sess["title"],
         }
 
-    result = run_turn(user_id=user_id, user_message=transcript)
-    return {"transcript": transcript, **result}
+    result = run_turn(
+        user_id=current_user["id"],
+        user_message=transcript,
+        session_id=sess["id"],
+        topic=topic,
+    )
+    updated_sess = get_session(current_user["id"], sess["id"]) or sess
+    return {
+        "transcript": transcript,
+        **result,
+        "session_id": sess["id"],
+        "session_title": updated_sess["title"],
+    }
 
 
-@app.post("/mistakes/{user_id}/{mistake_id}/resolve")
-def resolve_mistake_endpoint(
-    user_id: str,
-    mistake_id: int,
-    x_session_token: Optional[str] = Header(default=None),
+@app.post("/tts")
+async def tts_endpoint(
+    req: TTSRequest,
+    current_user: dict = Depends(get_current_user),
 ):
-    _validate_session(x_session_token, user_id, required=True)
+    snapshot = get_memory_snapshot(current_user["id"])
+    profile = snapshot["profile"]
+    lang = req.language_pref or profile.get("language_pref", "hinglish")
+    gender = req.voice_gender or profile.get("voice_gender", "female")
+
     try:
-        return resolve_mistake(user_id=user_id, mistake_id=mistake_id)
+        audio_bytes, media_type, engine_name = await synthesize_speech_with_engine(
+            text=req.text,
+            language_pref=lang,
+            voice_gender=gender,
+            speed=req.speed,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Voice synthesis failed: {e}")
+
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={"X-TTS-Engine": engine_name},
+    )
+
+
+@app.post("/mistakes/{mistake_id}/resolve")
+async def resolve_mistake_endpoint(
+    mistake_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    try:
+        return resolve_mistake(user_id=current_user["id"], mistake_id=mistake_id)
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
 
-@app.post("/history/{user_id}/clear")
-def clear_history_endpoint(
-    user_id: str,
-    x_session_token: Optional[str] = Header(default=None),
-):
-    _validate_session(x_session_token, user_id, required=True)
-    return clear_chat_history(user_id=user_id)
-
-
-
-@app.post("/mistakes/{user_id}/{mistake_id}/resolve")
-def resolve_mistake_endpoint(
-    user_id: str,
-    mistake_id: int,
-    x_session_token: Optional[str] = Header(default=None),
-):
-    _validate_session(x_session_token, user_id, required=True)
-    try:
-        return resolve_mistake(user_id=user_id, mistake_id=mistake_id)
-    except LookupError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-
-@app.post("/history/{user_id}/clear")
-def clear_history_endpoint(
-    user_id: str,
-    x_session_token: Optional[str] = Header(default=None),
-):
-    _validate_session(x_session_token, user_id, required=True)
-    return clear_chat_history(user_id=user_id)
+@app.post("/history/clear")
+async def clear_history_endpoint(current_user: dict = Depends(get_current_user)):
+    return clear_chat_history(user_id=current_user["id"])

@@ -4,7 +4,15 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from app.guardrails import check_input_guardrail, enforce_output_guardrail
-from app.db import add_xp, get_conn, get_memory_snapshot, get_or_create_user, init_db
+from app.db import (
+    add_xp,
+    get_memory_snapshot,
+    get_or_create_user,
+    get_session,
+    init_db,
+    record_chat_turn,
+    update_session_meta,
+)
 from app import tools as tool_impl
 
 load_dotenv()
@@ -100,6 +108,8 @@ def run_turn(
     user_message: str,
     prompt_version: str = "v3_optimized",
     model_name: str = "gemini-3.5-flash-lite",
+    session_id: str | None = None,
+    topic: str | None = None,
 ) -> dict:
     start = time.perf_counter()
     user_profile = get_or_create_user(user_id)
@@ -119,9 +129,10 @@ def run_turn(
             "skill_level": user_profile.get("skill_level", 1),
             "language_pref": lang_pref,
             "mistake_logged": False,
+            "session_id": session_id,
         }
 
-    memory = get_memory_snapshot(user_id)
+    memory = get_memory_snapshot(user_id, session_id=session_id)
     leveled_up = False
     current_skill_level = memory["profile"]["skill_level"]
 
@@ -194,20 +205,25 @@ def run_turn(
     xp_info = add_xp(user_id, xp_earned)
 
     # Persist user + assistant messages and update total cost
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO messages (user_id, role, content) VALUES (?, 'user', ?)",
-            (user_id, user_message),
-        )
-        conn.execute(
-            "INSERT INTO messages (user_id, role, content, tool_used, latency_ms, cost_paise) "
-            "VALUES (?, 'assistant', ?, ?, ?, ?)",
-            (user_id, reply_text, ",".join(tools_called) or None, latency_ms, cost_paise),
-        )
-        conn.execute(
-            "UPDATE users SET total_cost_paise = COALESCE(total_cost_paise, 0.0) + ? WHERE user_id = ?",
-            (cost_paise, user_id),
-        )
+    record_chat_turn(
+        user_id=user_id,
+        session_id=session_id,
+        user_message=user_message,
+        reply_text=reply_text,
+        tools_called=tools_called,
+        latency_ms=latency_ms,
+        cost_paise=cost_paise,
+    )
+
+    if session_id:
+        new_title = None
+        if len(memory["recent_history"]) == 0:
+            sess = get_session(user_id, session_id)
+            if sess and sess.get("title") == "New Chat":
+                cleaned_snippet = " ".join((user_message or "").strip().split())
+                if cleaned_snippet:
+                    new_title = (cleaned_snippet[:33] + "...") if len(cleaned_snippet) > 36 else cleaned_snippet
+        update_session_meta(user_id, session_id, title=new_title, touch=True)
 
     return {
         "reply": reply_text,
@@ -221,6 +237,7 @@ def run_turn(
         "skill_level": current_skill_level,
         "language_pref": lang_pref,
         "mistake_logged": "log_user_mistake" in tools_called,
+        "session_id": session_id,
     }
 
 

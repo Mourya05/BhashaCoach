@@ -1,4 +1,4 @@
-from app.db import get_conn, get_or_create_user
+from app.db import get_or_create_user, insert_mistake, set_user_skill_level
 
 LESSONS = {
     "tenses": {
@@ -83,22 +83,12 @@ def generate_3q_quiz(topic: str) -> dict:
 
 def log_user_mistake(user_id: str, concept: str, example_error: str) -> dict:
     """Logs a specific mistake the user made so the tutor remembers it in future sessions."""
-    get_or_create_user(user_id)
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO mistakes (user_id, concept, example_error) VALUES (?, ?, ?)",
-            (user_id, concept.strip(), example_error.strip()),
-        )
-    return {"status": "logged", "concept": concept, "example_error": example_error}
+    return insert_mistake(user_id=user_id, concept=concept, example_error=example_error)
 
 
 def adjust_difficulty(user_id: str, delta: int) -> dict:
     """Adjusts the user's skill_level by delta (+1 to level up, -1 to simplify). Clamped between 1 and 5."""
     user = get_or_create_user(user_id)
     new_level = max(1, min(5, user["skill_level"] + delta))
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE users SET skill_level = ? WHERE user_id = ?",
-            (new_level, user_id),
-        )
+    set_user_skill_level(user_id=user_id, new_level=new_level)
     return {"status": "updated", "old_level": user["skill_level"], "new_level": new_level}

@@ -12,75 +12,175 @@
     <!-- Toast Container -->
     <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-    <!-- Screen A: Auth & Onboarding Overlay -->
+    <!-- Auth Overlay (Sign In / Sign Up / Verification Pending) -->
     <section id="authOverlay" class="auth-overlay hidden" aria-label="Sign in or Create Account">
       <div class="auth-card">
         <div class="auth-brand">
           <div class="brand-logo">BC</div>
           <div>
             <h1>BhashaCoach</h1>
-            <p class="brand-sub">Bite-sized English, Interview &amp; Excel tutor</p>
+            <p class="brand-sub">Neural Indian AI tutor for English, Interviews &amp; Excel</p>
           </div>
         </div>
 
-        <div class="auth-tabs" role="tablist">
-          <button id="tabSignIn" class="auth-tab active" type="button" onclick="setAuthMode('signin')">Sign In</button>
-          <button id="tabSignUp" class="auth-tab" type="button" onclick="setAuthMode('signup')">Create Account</button>
+        <!-- Standard Auth Form -->
+        <div id="authFormWrap">
+          <div class="auth-tabs" role="tablist">
+            <button id="tabSignIn" class="auth-tab active" type="button" onclick="setAuthMode('signin')">Sign In</button>
+            <button id="tabSignUp" class="auth-tab" type="button" onclick="setAuthMode('signup')">Create Account</button>
+          </div>
+
+          <form id="authForm" onsubmit="handleAuthSubmit(event)">
+            <div id="signupNameGroup" class="field-group hidden">
+              <label for="authName">Full Name</label>
+              <input id="authName" type="text" autocomplete="name" placeholder="e.g. Kiran Kumar" maxlength="40" />
+            </div>
+
+            <div class="field-group">
+              <label for="authEmail">Email</label>
+              <input id="authEmail" type="email" autocomplete="email" placeholder="you@example.com" required />
+            </div>
+
+            <div class="field-group">
+              <label for="authPassword">Password</label>
+              <div class="password-field">
+                <input id="authPassword" type="password" minlength="6" autocomplete="current-password" placeholder="Min 6 characters" required />
+                <button
+                  id="togglePasswordBtn"
+                  type="button"
+                  class="password-toggle"
+                  aria-label="Show password"
+                  aria-pressed="false"
+                  onclick="togglePasswordVisibility('authPassword', this)"
+                >
+                  <svg class="icon-eye" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                    <circle cx="12" cy="12" r="3"></circle>
+                  </svg>
+                  <svg class="icon-eye-off hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                    <line x1="1" y1="1" x2="23" y2="23"></line>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div id="authError" class="auth-error hidden"></div>
+
+            <button id="authSubmitBtn" class="btn-primary full-width" type="submit">
+              Sign In
+            </button>
+          </form>
         </div>
 
-        <form id="authForm" onsubmit="handleAuthSubmit(event)">
-          <div class="field-group">
-            <label for="authUsername">Username</label>
-            <input id="authUsername" type="text" autocomplete="username" placeholder="e.g. rohit_99" minlength="2" maxlength="24" required />
-          </div>
-
-          <div class="field-group">
-            <label for="authPin">4-Digit PIN</label>
-            <input id="authPin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" autocomplete="current-password" placeholder="••••" required />
-          </div>
-
-          <!-- Extra fields for Create Account -->
-          <div id="signupFields" class="signup-fields hidden">
-            <div class="field-group">
-              <label for="authName">Your Name</label>
-              <input id="authName" type="text" placeholder="e.g. Rohit" maxlength="32" />
-            </div>
-
-            <div class="field-group">
-              <label>Choose Tutor Language</label>
-              <div id="onboardingLangGrid" class="lang-grid"></div>
-            </div>
-
-            <div class="field-group">
-              <label>Primary Goal</label>
-              <div id="onboardingGoalGrid" class="goal-chips"></div>
-            </div>
-          </div>
-
-          <div id="authError" class="auth-error hidden"></div>
-
-          <button id="authSubmitBtn" class="btn-primary full-width" type="submit">
-            Sign In
+        <!-- Verification Pending Card -->
+        <div id="verifyPendingWrap" class="verify-card hidden">
+          <div class="verify-icon">✉️</div>
+          <h2>Verify your email</h2>
+          <p class="verify-text">
+            Verification email sent to <strong id="verifyEmailDisplay"></strong>.
+            Open the link in your inbox to activate your account.
+          </p>
+          <div id="verifyError" class="auth-error hidden"></div>
+          <button id="resendBtn" class="btn-primary full-width" type="button" onclick="handleResendVerification()">
+            Resend verification email
           </button>
-        </form>
+          <button class="btn-secondary full-width" type="button" onclick="backToSignIn()">
+            Back to Sign In
+          </button>
+        </div>
       </div>
     </section>
 
-    <!-- Language Quick Picker Modal -->
-    <div id="langPickerModal" class="modal-backdrop hidden" onclick="closeLangPicker(event)">
-      <div class="modal-sheet" onclick="event.stopPropagation()">
+    <!-- Settings Drawer (Slide-up Sheet) -->
+    <div id="settingsModal" class="modal-backdrop hidden" onclick="closeSettingsDrawer()">
+      <div class="modal-sheet settings-sheet" onclick="event.stopPropagation()">
         <div class="modal-header">
-          <h3>Switch Tutor Language</h3>
-          <button class="icon-btn" type="button" onclick="closeLangPicker()">✕</button>
+          <div class="settings-user-head">
+            <div id="drawerAvatar" class="avatar-circle small">B</div>
+            <div>
+              <h3 id="drawerName">Learner</h3>
+              <p id="drawerEmail" class="drawer-email">user@example.com</p>
+            </div>
+          </div>
+          <button class="icon-btn" type="button" onclick="closeSettingsDrawer()">✕</button>
         </div>
-        <div id="quickLangList" class="lang-grid"></div>
+
+        <div class="settings-card">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Neural Voice</div>
+              <div class="setting-desc">Choose female or male Indian voice</div>
+            </div>
+            <div class="gender-toggle">
+              <button id="genderFemaleBtn" class="gender-btn active" type="button" onclick="setVoiceGender('female')">Female</button>
+              <button id="genderMaleBtn" class="gender-btn" type="button" onclick="setVoiceGender('male')">Male</button>
+            </div>
+          </div>
+
+          <div class="setting-row column">
+            <div class="setting-row-head">
+              <div class="setting-title">Voice Speed</div>
+              <span id="voiceRateValue" class="muted-val">1.00x</span>
+            </div>
+            <input id="settingVoiceRate" type="range" min="0.85" max="1.25" step="0.05" value="1.0" oninput="updateVoiceRate(this.value)" />
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Auto-Speak Replies</div>
+              <div class="setting-desc">Play neural voice on incoming tutor replies</div>
+            </div>
+            <label class="switch">
+              <input id="settingAutoVoice" type="checkbox" onchange="toggleAutoVoice(this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Dev Telemetry</div>
+              <div class="setting-desc">Show latency, cost, words &amp; tools</div>
+            </div>
+            <label class="switch">
+              <input id="settingTelemetry" type="checkbox" onchange="toggleTelemetry(this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="drawer-actions">
+          <button class="btn-secondary full-width" type="button" onclick="deleteActiveSessionFromSettings()">
+            Delete Current Chat
+          </button>
+          <button class="btn-danger full-width" type="button" onclick="signOut()">
+            Sign Out
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Chat History Drawer -->
+    <div id="historyModal" class="modal-backdrop hidden" onclick="closeHistoryDrawer()">
+      <div class="modal-sheet history-sheet" onclick="event.stopPropagation()">
+        <div class="modal-header">
+          <div>
+            <h3>Chat History</h3>
+            <p class="drawer-email">Separate chats · Shared XP &amp; Mistakes</p>
+          </div>
+          <div class="history-head-actions">
+            <button class="btn-new-mini" type="button" onclick="createNewSessionFromDrawer()">+ New</button>
+            <button class="icon-btn" type="button" onclick="closeHistoryDrawer()">✕</button>
+          </div>
+        </div>
+        <div id="historyDrawerList" class="history-drawer-list"></div>
       </div>
     </div>
 
     <!-- Conversational Voice Assistant / Talk Mode Overlay -->
     <section id="voiceOverlay" class="voice-overlay hidden" aria-label="Voice Call Mode">
       <div class="voice-topbar">
-        <span class="voice-badge" id="voiceLangLabel">Hinglish Mode</span>
+        <span class="voice-badge" id="voiceLangLabel">Hinglish • Swara</span>
         <button class="btn-ghost" type="button" onclick="closeVoiceMode()">End Call</button>
       </div>
 
@@ -117,35 +217,123 @@
       </div>
     </section>
 
-    <!-- Screen B: App Shell -->
+    <!-- App Top Bar -->
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand-mini">BC</div>
         <div class="title-wrap">
           <span class="app-title">BhashaCoach</span>
-          <button id="langPillBtn" class="lang-pill" type="button" onclick="openLangPicker()" title="Switch language">
-            Hinglish ▾
-          </button>
+          <span id="topContextBadge" class="context-badge hidden">Hinglish</span>
         </div>
       </div>
 
       <div class="topbar-right">
         <span class="stat-pill streak" id="topStreak" title="Daily streak">🔥 1d</span>
-        <div class="xp-pill" title="Level and XP progress">
-          <div class="xp-text" id="topLevelXp">Lvl 1 • 0/100 XP</div>
-          <div class="xp-bar-track">
-            <div class="xp-bar-fill" id="topXpFill" style="width: 0%"></div>
-          </div>
-        </div>
         <button id="autoVoiceTopBtn" class="icon-btn" type="button" onclick="toggleAutoVoice()" title="Toggle Auto-Voice">
           🔇
+        </button>
+        <button id="settingsAvatarBtn" class="avatar-btn" type="button" onclick="openSettingsDrawer()" title="Profile &amp; Settings">
+          L
         </button>
       </div>
     </header>
 
     <main class="main-content">
-      <!-- Tab 1: Coach -->
-      <section id="tabCoach" class="tab-panel active">
+      <!-- Tab 1: Home Hub (Default Landing Screen) -->
+      <section id="tabHome" class="tab-panel active">
+        <div class="home-scroll">
+          <!-- Progress Hero Card -->
+          <div class="hero-card">
+            <div class="hero-top">
+              <div>
+                <p id="homeGreeting" class="hero-greeting">Namaste, Learner</p>
+                <h2 class="hero-subtitle">Ready for today's 2-min practice?</h2>
+              </div>
+              <span id="homeLevelBadge" class="rank-badge">Lvl 1</span>
+            </div>
+
+            <div class="hero-xp-wrap">
+              <div class="xp-card-top">
+                <span id="homeXpLabel">0 / 100 XP to next rank</span>
+                <span id="homeXpTotal" class="emerald-text">0 XP</span>
+              </div>
+              <div class="xp-bar-track large">
+                <div id="homeXpFill" class="xp-bar-fill" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="hero-stats-strip">
+              <div class="mini-stat">
+                <strong id="homeStatStreak" class="amber-text">🔥 1d</strong>
+                <span>Streak</span>
+              </div>
+              <div class="mini-stat">
+                <strong id="homeStatTurns">0</strong>
+                <span>Turns</span>
+              </div>
+              <div class="mini-stat">
+                <strong id="homeStatFixed" class="emerald-text">0</strong>
+                <span>Fixed</span>
+              </div>
+              <div id="homeCostPill" class="mini-stat hidden">
+                <strong id="homeStatCost">0.00p</strong>
+                <span>AI Cost</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Choose Your Language -->
+          <div class="section-block">
+            <div class="section-head">
+              <h3>Choose Your Language</h3>
+              <span class="section-hint">Neural Indian Voice</span>
+            </div>
+            <div id="homeLangGrid" class="lang-grid"></div>
+          </div>
+
+          <!-- Choose a Topic -->
+          <div class="section-block">
+            <div class="section-head">
+              <h3>Choose a Topic</h3>
+              <span class="section-hint">Starts a new chat</span>
+            </div>
+            <div id="homeTopicsList" class="topics-list"></div>
+          </div>
+
+          <!-- Recent Chats -->
+          <div class="section-block">
+            <div class="section-head">
+              <h3>Recent Chats</h3>
+              <button id="homeViewAllBtn" class="link-btn hidden" type="button" onclick="openHistoryDrawer()">View All</button>
+            </div>
+            <div id="homeRecentChats" class="recent-chats-list"></div>
+          </div>
+
+          <!-- Quick Voice Practice CTA -->
+          <button class="voice-cta-banner" type="button" onclick="launchVoiceFromHome()">
+            <div class="voice-cta-left">
+              <span class="voice-cta-icon">🎙️</span>
+              <div>
+                <strong>Talk to BhashaCoach (Voice Mode)</strong>
+                <p>Practice speaking live with neural Indian voice</p>
+              </div>
+            </div>
+            <span class="voice-cta-arrow">→</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Tab 2: Coach -->
+      <section id="tabCoach" class="tab-panel">
+        <div class="coach-context-strip">
+          <button class="chats-drawer-btn" type="button" onclick="openHistoryDrawer()" title="Switch chat session">
+            <span>☰ Chats</span>
+            <span class="sep">·</span>
+            <strong id="coachSessionTitle" class="session-title-trunc">New Chat</strong>
+          </button>
+          <button class="btn-new-chat" type="button" onclick="startFreshChat()">+ New</button>
+        </div>
+
         <div id="chatScroll" class="chat-scroll"></div>
 
         <div id="quickChips" class="quick-chips"></div>
@@ -170,7 +358,7 @@
         </div>
       </section>
 
-      <!-- Tab 2: Mistakes -->
+      <!-- Tab 3: Mistakes -->
       <section id="tabMistakes" class="tab-panel">
         <div class="panel-header">
           <div>
@@ -184,109 +372,15 @@
         </div>
         <div id="mistakesList" class="mistakes-list"></div>
       </section>
-
-      <!-- Tab 3: Progress -->
-      <section id="tabProgress" class="tab-panel">
-        <div class="progress-scroll">
-          <div class="profile-hero">
-            <div id="profileAvatar" class="avatar-circle">R</div>
-            <div class="profile-info">
-              <h2 id="profileName">Learner</h2>
-              <p id="profileHandle" class="profile-handle">@learner</p>
-              <div class="rank-row">
-                <span id="profileRankBadge" class="rank-badge">Rank 1 • Skill Lvl 1/5</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="xp-card">
-            <div class="xp-card-top">
-              <span id="xpCardLabel">0 / 100 XP to Rank 2</span>
-              <span id="xpTotalLabel" class="emerald-text">0 XP total</span>
-            </div>
-            <div class="xp-bar-track large">
-              <div id="xpCardFill" class="xp-bar-fill" style="width: 0%"></div>
-            </div>
-          </div>
-
-          <div class="stats-grid">
-            <div class="stat-card">
-              <span class="stat-label">Current Streak</span>
-              <strong id="statStreak" class="stat-value amber-text">🔥 1 day</strong>
-            </div>
-            <div class="stat-card">
-              <span class="stat-label">Total Turns</span>
-              <strong id="statTurns" class="stat-value">0</strong>
-            </div>
-            <div class="stat-card">
-              <span class="stat-label">Mistakes Fixed</span>
-              <strong id="statFixed" class="stat-value emerald-text">0</strong>
-            </div>
-            <div class="stat-card">
-              <span class="stat-label">Total AI Cost</span>
-              <strong id="statCost" class="stat-value">₹0.00</strong>
-            </div>
-          </div>
-
-          <div class="settings-card">
-            <h3>Tutor Language</h3>
-            <div id="progressLangGrid" class="lang-grid compact"></div>
-          </div>
-
-          <div class="settings-card">
-            <h3>Learning Goal</h3>
-            <div id="progressGoalGrid" class="goal-chips"></div>
-          </div>
-
-          <div class="settings-card">
-            <h3>App &amp; Voice Settings</h3>
-
-            <div class="setting-row">
-              <div>
-                <div class="setting-title">Auto-Speak Replies</div>
-                <div class="setting-desc">Read incoming tutor messages aloud</div>
-              </div>
-              <label class="switch">
-                <input id="settingAutoVoice" type="checkbox" onchange="toggleAutoVoice(this.checked)" />
-                <span class="slider"></span>
-              </label>
-            </div>
-
-            <div class="setting-row column">
-              <div class="setting-row-head">
-                <div class="setting-title">Voice Speed</div>
-                <span id="voiceRateValue" class="muted-val">1.00x</span>
-              </div>
-              <input id="settingVoiceRate" type="range" min="0.85" max="1.25" step="0.05" value="1.0" oninput="updateVoiceRate(this.value)" />
-            </div>
-
-            <div class="setting-row">
-              <div>
-                <div class="setting-title">Dev Telemetry</div>
-                <div class="setting-desc">Show latency, cost, words &amp; tools on replies</div>
-              </div>
-              <label class="switch">
-                <input id="settingTelemetry" type="checkbox" onchange="toggleTelemetry(this.checked)" />
-                <span class="slider"></span>
-              </label>
-            </div>
-          </div>
-
-          <div class="account-actions">
-            <button class="btn-secondary full-width" type="button" onclick="clearChatKeepMemory()">
-              New Chat (Keep Memory &amp; XP)
-            </button>
-            <button class="btn-danger full-width" type="button" onclick="signOut()">
-              Switch Account / Sign Out
-            </button>
-          </div>
-        </div>
-      </section>
     </main>
 
     <!-- Bottom Navigation Bar -->
     <nav class="bottom-nav" aria-label="Main navigation">
-      <button id="navCoach" class="nav-item active" type="button" onclick="switchTab('coach')">
+      <button id="navHome" class="nav-item active" type="button" onclick="switchTab('home')">
+        <span class="nav-icon">🏠</span>
+        <span class="nav-label">Home</span>
+      </button>
+      <button id="navCoach" class="nav-item" type="button" onclick="switchTab('coach')">
         <span class="nav-icon">💬</span>
         <span class="nav-label">Coach</span>
       </button>
@@ -294,10 +388,6 @@
         <span class="nav-icon">📓</span>
         <span class="nav-label">Mistakes</span>
         <span id="mistakesNavBadge" class="nav-badge hidden">0</span>
-      </button>
-      <button id="navProgress" class="nav-item" type="button" onclick="switchTab('progress')">
-        <span class="nav-icon">📈</span>
-        <span class="nav-label">Progress</span>
       </button>
     </nav>
   </div>
