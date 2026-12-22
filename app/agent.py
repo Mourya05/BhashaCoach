@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from app.guardrails import check_input_guardrail, enforce_output_guardrail
-from app.db import get_conn, get_memory_snapshot, init_db
+from app.db import add_xp, get_conn, get_memory_snapshot, get_or_create_user, init_db
 from app import tools as tool_impl
 
 load_dotenv()
@@ -15,6 +15,29 @@ client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 # 1 USD = 8500 paise -> $0.15 = 1275 paise/1M tokens; $0.60 = 5100 paise/1M tokens
 INPUT_PAISE_PER_1M = 1275.0
 OUTPUT_PAISE_PER_1M = 5100.0
+
+LANGUAGE_STYLES = {
+    "hinglish": (
+        "LANGUAGE MODE: HINGLISH. Speak in casual, natural Hindi + simple English in Latin script "
+        "(e.g., 'Dekho, simple rule hai...'). NEVER use Devanagari or robotic textbook Hindi."
+    ),
+    "tenglish": (
+        "LANGUAGE MODE: TENGLISH. Speak in casual, natural Telugu + simple English in Latin script "
+        "(e.g., 'Choodu, simple rule enti ante...'). NEVER use Telugu script; write Telugu words naturally in English letters."
+    ),
+    "tanglish": (
+        "LANGUAGE MODE: TANGLISH. Speak in casual, natural Tamil + simple English in Latin script "
+        "(e.g., 'Paaru, simple rule enna na...'). NEVER use Tamil script; write Tamil words naturally in English letters."
+    ),
+    "marathi": (
+        "LANGUAGE MODE: MARATHI (Romanized). Speak in casual, natural Marathi + simple English in Latin script "
+        "(e.g., 'Bagh, simple rule ahe...'). NEVER use Devanagari script; write Marathi words naturally in English letters."
+    ),
+    "english": (
+        "LANGUAGE MODE: INDIAN ENGLISH. Speak in warm, simple, everyday Indian English. "
+        "Keep sentences short, encouraging, and easy to understand for a beginner."
+    ),
+}
 
 PROMPTS = {
     "v1_baseline": (
@@ -37,7 +60,7 @@ PROMPTS = {
         "5. END WITH 1 ACTION: Always end with one tiny question or practice prompt so the user replies."
     ),
     "v3_optimized": (
-        "You are BhashaCoach, a sharp, friendly Hinglish micro-tutor for Indian learners on budget phones.\n"
+        "You are BhashaCoach, a sharp, friendly micro-tutor for Indian learners on budget phones.\n"
         "MANDATORY TOOL RULES (NEVER SKIP):\n"
         "1. CURRICULUM: If the user asks to learn tenses, interview intro, or Excel, you MUST call `fetch_micro_lesson` FIRST. Never teach from memory alone.\n"
         "2. MISTAKES: If the user's message contains ANY English grammar, tense, or phrasing error (e.g., 'Myself Rohit', 'I am going daily', 'have submitted yesterday'), you MUST call `log_user_mistake` BEFORE replying.\n"
@@ -45,7 +68,7 @@ PROMPTS = {
         "4. QUIZ: Call `generate_3q_quiz` ONLY when the user explicitly asks for a quiz/test. NEVER call it if they are confused.\n"
         "STYLE RULES:\n"
         "- STRICT LENGTH: Max 65 words. No walls of text.\n"
-        "- NATURAL HINGLISH: Talk like a helpful senior from Indore/Hyderabad. No robotic textbook Hindi.\n"
+        "- NATURAL TONE: Talk like a helpful senior from Indore/Hyderabad/Vizag/Chennai/Pune in the active language mode.\n"
         "- END WITH 1 ACTION: Always end with one short practice prompt or question."
     ),
 }
@@ -66,8 +89,8 @@ def build_context_block(memory: dict) -> str:
         else "None yet"
     )
     return (
-        f"[USER MEMORY] Name: {p['name']} | Pref: {p['language_pref']} | "
-        f"Level: {p['skill_level']}/5 | Streak: {p['streak_days']}d | "
+        f"[USER MEMORY] Name: {p['name']} | Pref: {p['language_pref']} | Goal: {p.get('goal', 'interview_intro')} | "
+        f"Level: {p['skill_level']}/5 | XP: {p.get('xp', 0)} | Streak: {p['streak_days']}d | "
         f"Past mistakes: {mistake_str}"
     )
 
@@ -79,7 +102,10 @@ def run_turn(
     model_name: str = "gemini-3.5-flash-lite",
 ) -> dict:
     start = time.perf_counter()
-    guard = check_input_guardrail(user_message)
+    user_profile = get_or_create_user(user_id)
+    lang_pref = user_profile.get("language_pref", "hinglish")
+
+    guard = check_input_guardrail(user_message, language_pref=lang_pref)
     if not guard["allowed"]:
         return {
             "reply": guard["redirect_reply"],
@@ -88,10 +114,19 @@ def run_turn(
             "latency_ms": int((time.perf_counter() - start) * 1000),
             "cost_paise": 0.0,
             "word_count": len(guard["redirect_reply"].split()),
+            "xp_earned": 0,
+            "new_xp": user_profile.get("xp", 0),
+            "skill_level": user_profile.get("skill_level", 1),
+            "language_pref": lang_pref,
+            "mistake_logged": False,
         }
+
     memory = get_memory_snapshot(user_id)
+    leveled_up = False
+    current_skill_level = memory["profile"]["skill_level"]
 
     # Wrap tools that need user_id so the LLM doesn't have to guess user_id
+    # IMPORTANT: Do not put default parameter values in these wrapped tool signatures.
     def fetch_micro_lesson(topic: str, level: int) -> dict:
         """Fetch a micro-lesson. topic must be one of: tenses, interview_intro, excel_basics. level is 1 or 2."""
         return tool_impl.fetch_micro_lesson(topic=topic, level=level)
@@ -106,7 +141,12 @@ def run_turn(
 
     def adjust_difficulty(delta: int) -> dict:
         """Adjust user difficulty level by +1 (harder) or -1 (easier)."""
-        return tool_impl.adjust_difficulty(user_id=user_id, delta=delta)
+        nonlocal leveled_up, current_skill_level
+        res = tool_impl.adjust_difficulty(user_id=user_id, delta=delta)
+        if res.get("new_level", 1) > res.get("old_level", 1):
+            leveled_up = True
+        current_skill_level = res.get("new_level", current_skill_level)
+        return res
 
     # Build conversation history
     contents = []
@@ -115,7 +155,9 @@ def run_turn(
         contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
 
-    system_instruction = f"{PROMPTS[prompt_version]}\n\n{build_context_block(memory)}"
+    lang_instruction = LANGUAGE_STYLES.get(lang_pref, LANGUAGE_STYLES["hinglish"])
+    base_prompt = PROMPTS.get(prompt_version, PROMPTS["v3_optimized"])
+    system_instruction = f"{base_prompt}\n\n{lang_instruction}\n\n{build_context_block(memory)}"
 
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -147,6 +189,10 @@ def run_turn(
     reply_text = (response.text or "").strip()
     reply_text, was_truncated = enforce_output_guardrail(reply_text)
 
+    # Award +10 XP for completed turn, +15 bonus XP if leveled up
+    xp_earned = 10 + (15 if leveled_up else 0)
+    xp_info = add_xp(user_id, xp_earned)
+
     # Persist user + assistant messages and update total cost
     with get_conn() as conn:
         conn.execute(
@@ -159,7 +205,7 @@ def run_turn(
             (user_id, reply_text, ",".join(tools_called) or None, latency_ms, cost_paise),
         )
         conn.execute(
-            "UPDATE users SET total_cost_paise = total_cost_paise + ? WHERE user_id = ?",
+            "UPDATE users SET total_cost_paise = COALESCE(total_cost_paise, 0.0) + ? WHERE user_id = ?",
             (cost_paise, user_id),
         )
 
@@ -170,6 +216,11 @@ def run_turn(
         "cost_paise": cost_paise,
         "word_count": len(reply_text.split()),
         "guardrail_triggered": "output_truncated" if was_truncated else None,
+        "xp_earned": xp_earned,
+        "new_xp": xp_info["xp"],
+        "skill_level": current_skill_level,
+        "language_pref": lang_pref,
+        "mistake_logged": "log_user_mistake" in tools_called,
     }
 
 

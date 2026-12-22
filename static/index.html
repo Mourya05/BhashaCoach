@@ -2,147 +2,306 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>BhashaCoach — Hinglish AI Tutor</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
-    body { background: #0d0d12; color: #f1f1f5; display: flex; justify-content: center; height: 100dvh; }
-    .app { width: 100%; max-width: 440px; display: flex; flex-direction: column; height: 100%; background: #14141c; border-left: 1px solid #262636; border-right: 1px solid #262636; }
-    header { padding: 12px 14px; background: #1b1b26; border-bottom: 1px solid #2a2a3d; display: flex; justify-content: space-between; align-items: center; }
-    header h1 { font-size: 16px; color: #c084fc; }
-    .stats { font-size: 11px; color: #a1a1b5; display: flex; gap: 8px; }
-    .badge { background: #262638; padding: 3px 7px; border-radius: 10px; color: #e2e8f0; }
-    .chat { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-    .msg { max-width: 85%; padding: 10px 12px; border-radius: 14px; font-size: 14px; line-height: 1.45; white-space: pre-wrap; }
-    .user { align-self: flex-end; background: #7c3aed; color: #fff; border-bottom-right-radius: 4px; }
-    .bot { align-self: flex-start; background: #222230; color: #f1f1f5; border-bottom-left-radius: 4px; }
-    .meta { font-size: 10px; color: #94a3b8; margin-top: 5px; display: flex; gap: 8px; flex-wrap: wrap; }
-    .chips { display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto; background: #181822; border-top: 1px solid #262636; }
-    .chip { background: #262638; color: #ddd6fe; border: 1px solid #3b3b54; border-radius: 14px; padding: 5px 10px; font-size: 12px; white-space: nowrap; cursor: pointer; }
-    .input-bar { display: flex; gap: 8px; padding: 10px; background: #1b1b26; border-top: 1px solid #2a2a3d; }
-    input { flex: 1; background: #0f0f16; color: #fff; border: 1px solid #32324a; border-radius: 20px; padding: 10px 14px; font-size: 14px; outline: none; }
-    button { background: #7c3aed; color: #fff; border: none; border-radius: 20px; padding: 0 14px; font-size: 14px; font-weight: 600; cursor: pointer; }
-    button.mic { background: #262638; padding: 0 12px; }
-    button.mic.recording { background: #dc2626; }
-    button:disabled { opacity: 0.5; }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0b0b12" />
+  <title>BhashaCoach — Micro-Learning AI Tutor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="app">
-    <header>
-      <h1>BhashaCoach</h1>
-      <div class="stats">
-        <span class="badge" id="lvl">Lvl 1</span>
-        <span class="badge" id="cost">₹0.00</span>
+  <div class="app-shell">
+    <!-- Toast Container -->
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+    <!-- Screen A: Auth & Onboarding Overlay -->
+    <section id="authOverlay" class="auth-overlay hidden" aria-label="Sign in or Create Account">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <div class="brand-logo">BC</div>
+          <div>
+            <h1>BhashaCoach</h1>
+            <p class="brand-sub">Bite-sized English, Interview &amp; Excel tutor</p>
+          </div>
+        </div>
+
+        <div class="auth-tabs" role="tablist">
+          <button id="tabSignIn" class="auth-tab active" type="button" onclick="setAuthMode('signin')">Sign In</button>
+          <button id="tabSignUp" class="auth-tab" type="button" onclick="setAuthMode('signup')">Create Account</button>
+        </div>
+
+        <form id="authForm" onsubmit="handleAuthSubmit(event)">
+          <div class="field-group">
+            <label for="authUsername">Username</label>
+            <input id="authUsername" type="text" autocomplete="username" placeholder="e.g. rohit_99" minlength="2" maxlength="24" required />
+          </div>
+
+          <div class="field-group">
+            <label for="authPin">4-Digit PIN</label>
+            <input id="authPin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" autocomplete="current-password" placeholder="••••" required />
+          </div>
+
+          <!-- Extra fields for Create Account -->
+          <div id="signupFields" class="signup-fields hidden">
+            <div class="field-group">
+              <label for="authName">Your Name</label>
+              <input id="authName" type="text" placeholder="e.g. Rohit" maxlength="32" />
+            </div>
+
+            <div class="field-group">
+              <label>Choose Tutor Language</label>
+              <div id="onboardingLangGrid" class="lang-grid"></div>
+            </div>
+
+            <div class="field-group">
+              <label>Primary Goal</label>
+              <div id="onboardingGoalGrid" class="goal-chips"></div>
+            </div>
+          </div>
+
+          <div id="authError" class="auth-error hidden"></div>
+
+          <button id="authSubmitBtn" class="btn-primary full-width" type="submit">
+            Sign In
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Language Quick Picker Modal -->
+    <div id="langPickerModal" class="modal-backdrop hidden" onclick="closeLangPicker(event)">
+      <div class="modal-sheet" onclick="event.stopPropagation()">
+        <div class="modal-header">
+          <h3>Switch Tutor Language</h3>
+          <button class="icon-btn" type="button" onclick="closeLangPicker()">✕</button>
+        </div>
+        <div id="quickLangList" class="lang-grid"></div>
+      </div>
+    </div>
+
+    <!-- Conversational Voice Assistant / Talk Mode Overlay -->
+    <section id="voiceOverlay" class="voice-overlay hidden" aria-label="Voice Call Mode">
+      <div class="voice-topbar">
+        <span class="voice-badge" id="voiceLangLabel">Hinglish Mode</span>
+        <button class="btn-ghost" type="button" onclick="closeVoiceMode()">End Call</button>
+      </div>
+
+      <div class="voice-center">
+        <div id="voiceOrb" class="voice-orb state-idle">
+          <div class="orb-ring ring-1"></div>
+          <div class="orb-ring ring-2"></div>
+          <div class="orb-core">
+            <span id="voiceOrbIcon">🎙️</span>
+          </div>
+        </div>
+        <div id="voiceStateText" class="voice-state-text">Tap mic to speak</div>
+        <div id="voiceHintText" class="voice-hint-text">Speak naturally in your chosen language</div>
+      </div>
+
+      <div class="voice-captions">
+        <div id="voiceTranscriptBox" class="caption-box hidden">
+          <span class="caption-label">You</span>
+          <p id="voiceTranscriptText"></p>
+        </div>
+        <div id="voiceReplyBox" class="caption-box reply hidden">
+          <span class="caption-label">BhashaCoach</span>
+          <p id="voiceReplyText"></p>
+        </div>
+      </div>
+
+      <div class="voice-controls">
+        <button id="voiceInterruptBtn" class="btn-secondary hidden" type="button" onclick="stopSpeaking()">
+          Stop Speaking
+        </button>
+        <button id="voiceActionBtn" class="btn-voice-main" type="button" onclick="toggleVoiceCapture()">
+          Tap to Speak
+        </button>
+      </div>
+    </section>
+
+    <!-- Screen B: App Shell -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mini">BC</div>
+        <div class="title-wrap">
+          <span class="app-title">BhashaCoach</span>
+          <button id="langPillBtn" class="lang-pill" type="button" onclick="openLangPicker()" title="Switch language">
+            Hinglish ▾
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span class="stat-pill streak" id="topStreak" title="Daily streak">🔥 1d</span>
+        <div class="xp-pill" title="Level and XP progress">
+          <div class="xp-text" id="topLevelXp">Lvl 1 • 0/100 XP</div>
+          <div class="xp-bar-track">
+            <div class="xp-bar-fill" id="topXpFill" style="width: 0%"></div>
+          </div>
+        </div>
+        <button id="autoVoiceTopBtn" class="icon-btn" type="button" onclick="toggleAutoVoice()" title="Toggle Auto-Voice">
+          🔇
+        </button>
       </div>
     </header>
 
-    <div class="chat" id="chat">
-      <div class="msg bot">Namaste! Main BhashaCoach hoon. Aaj kya seekhna hai — Tenses, Interview Intro, ya Excel basics?</div>
-    </div>
+    <main class="main-content">
+      <!-- Tab 1: Coach -->
+      <section id="tabCoach" class="tab-panel active">
+        <div id="chatScroll" class="chat-scroll"></div>
 
-    <div class="chips">
-      <button class="chip" onclick="sendQuick('Sir mujhe tense smjh nhi aa rha')">Tenses seekho</button>
-      <button class="chip" onclick="sendQuick('Kal interview hai, self intro sikhao')">Interview Intro</button>
-      <button class="chip" onclick="sendQuick('Excel me SUM aur VLOOKUP batao')">Excel Basics</button>
-      <button class="chip" onclick="sendQuick('Ready hoon, tenses ka quiz lo')">3Q Quiz lo</button>
-    </div>
+        <div id="quickChips" class="quick-chips"></div>
 
-    <div class="input-bar">
-      <button class="mic" id="micBtn" title="Record voice note">🎤</button>
-      <input id="msgInput" placeholder="Hinglish mein likho..." onkeydown="if(event.key==='Enter') sendMsg()" />
-      <button id="sendBtn" onclick="sendMsg()">Send</button>
-    </div>
+        <div class="composer-bar">
+          <button id="talkModeBtn" class="btn-talk" type="button" onclick="openVoiceMode()" title="Voice Call Mode">
+            📞
+          </button>
+          <button id="micBtn" class="btn-mic" type="button" onclick="toggleQuickMic()" title="Record voice note">
+            🎙️
+          </button>
+          <input
+            id="msgInput"
+            type="text"
+            placeholder="Type in Hinglish or English..."
+            autocomplete="off"
+            onkeydown="if(event.key==='Enter') sendChatMessage()"
+          />
+          <button id="sendBtn" class="btn-send" type="button" onclick="sendChatMessage()">
+            Send
+          </button>
+        </div>
+      </section>
+
+      <!-- Tab 2: Mistakes -->
+      <section id="tabMistakes" class="tab-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Mistake Notebook</h2>
+            <p class="panel-sub">Your AI tutor remembers these across sessions. Fix them to earn +20 XP!</p>
+          </div>
+          <div class="filter-pills">
+            <button id="filterActiveBtn" class="filter-pill active" type="button" onclick="setMistakeFilter('active')">Active</button>
+            <button id="filterResolvedBtn" class="filter-pill" type="button" onclick="setMistakeFilter('resolved')">Resolved</button>
+          </div>
+        </div>
+        <div id="mistakesList" class="mistakes-list"></div>
+      </section>
+
+      <!-- Tab 3: Progress -->
+      <section id="tabProgress" class="tab-panel">
+        <div class="progress-scroll">
+          <div class="profile-hero">
+            <div id="profileAvatar" class="avatar-circle">R</div>
+            <div class="profile-info">
+              <h2 id="profileName">Learner</h2>
+              <p id="profileHandle" class="profile-handle">@learner</p>
+              <div class="rank-row">
+                <span id="profileRankBadge" class="rank-badge">Rank 1 • Skill Lvl 1/5</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="xp-card">
+            <div class="xp-card-top">
+              <span id="xpCardLabel">0 / 100 XP to Rank 2</span>
+              <span id="xpTotalLabel" class="emerald-text">0 XP total</span>
+            </div>
+            <div class="xp-bar-track large">
+              <div id="xpCardFill" class="xp-bar-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-card">
+              <span class="stat-label">Current Streak</span>
+              <strong id="statStreak" class="stat-value amber-text">🔥 1 day</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Total Turns</span>
+              <strong id="statTurns" class="stat-value">0</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Mistakes Fixed</span>
+              <strong id="statFixed" class="stat-value emerald-text">0</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Total AI Cost</span>
+              <strong id="statCost" class="stat-value">₹0.00</strong>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <h3>Tutor Language</h3>
+            <div id="progressLangGrid" class="lang-grid compact"></div>
+          </div>
+
+          <div class="settings-card">
+            <h3>Learning Goal</h3>
+            <div id="progressGoalGrid" class="goal-chips"></div>
+          </div>
+
+          <div class="settings-card">
+            <h3>App &amp; Voice Settings</h3>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">Auto-Speak Replies</div>
+                <div class="setting-desc">Read incoming tutor messages aloud</div>
+              </div>
+              <label class="switch">
+                <input id="settingAutoVoice" type="checkbox" onchange="toggleAutoVoice(this.checked)" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row column">
+              <div class="setting-row-head">
+                <div class="setting-title">Voice Speed</div>
+                <span id="voiceRateValue" class="muted-val">1.00x</span>
+              </div>
+              <input id="settingVoiceRate" type="range" min="0.85" max="1.25" step="0.05" value="1.0" oninput="updateVoiceRate(this.value)" />
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">Dev Telemetry</div>
+                <div class="setting-desc">Show latency, cost, words &amp; tools on replies</div>
+              </div>
+              <label class="switch">
+                <input id="settingTelemetry" type="checkbox" onchange="toggleTelemetry(this.checked)" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="account-actions">
+            <button class="btn-secondary full-width" type="button" onclick="clearChatKeepMemory()">
+              New Chat (Keep Memory &amp; XP)
+            </button>
+            <button class="btn-danger full-width" type="button" onclick="signOut()">
+              Switch Account / Sign Out
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation Bar -->
+    <nav class="bottom-nav" aria-label="Main navigation">
+      <button id="navCoach" class="nav-item active" type="button" onclick="switchTab('coach')">
+        <span class="nav-icon">💬</span>
+        <span class="nav-label">Coach</span>
+      </button>
+      <button id="navMistakes" class="nav-item" type="button" onclick="switchTab('mistakes')">
+        <span class="nav-icon">📓</span>
+        <span class="nav-label">Mistakes</span>
+        <span id="mistakesNavBadge" class="nav-badge hidden">0</span>
+      </button>
+      <button id="navProgress" class="nav-item" type="button" onclick="switchTab('progress')">
+        <span class="nav-icon">📈</span>
+        <span class="nav-label">Progress</span>
+      </button>
+    </nav>
   </div>
 
-  <script>
-    const USER_ID = "demo_user";
-    const chat = document.getElementById("chat");
-    const input = document.getElementById("msgInput");
-    const sendBtn = document.getElementById("sendBtn");
-    const micBtn = document.getElementById("micBtn");
-
-    function addMsg(text, cls, meta = "") {
-      const div = document.createElement("div");
-      div.className = "msg " + cls;
-      div.textContent = text;
-      if (meta) {
-        const m = document.createElement("div");
-        m.className = "meta";
-        m.textContent = meta;
-        div.appendChild(m);
-      }
-      chat.appendChild(div);
-      chat.scrollTop = chat.scrollHeight;
-    }
-
-    async function refreshProfile() {
-      const res = await fetch(`/profile/${USER_ID}`);
-      const data = await res.json();
-      document.getElementById("lvl").textContent = `Lvl ${data.profile.skill_level}`;
-      document.getElementById("cost").textContent = `${data.profile.total_cost_paise.toFixed(2)}p`;
-    }
-
-    function sendQuick(text) {
-      input.value = text;
-      sendMsg();
-    }
-
-    async function sendMsg() {
-      const text = input.value.trim();
-      if (!text) return;
-      input.value = "";
-      addMsg(text, "user");
-      sendBtn.disabled = true;
-      try {
-        const res = await fetch("/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id: USER_ID, message: text })
-        });
-        const data = await res.json();
-        const tools = data.tools_called?.length ? `tools: ${data.tools_called.join(", ")}` : "no tools";
-        const guard = data.guardrail_triggered ? ` | guard: ${data.guardrail_triggered}` : "";
-        addMsg(data.reply, "bot", `${data.latency_ms}ms | ${data.cost_paise}p | ${data.word_count}w | ${tools}${guard}`);
-        refreshProfile();
-      } catch (e) {
-        addMsg("Network error. Dobara try karo.", "bot");
-      } finally {
-        sendBtn.disabled = false;
-        input.focus();
-      }
-    }
-
-    // Voice note recording
-    let mediaRecorder, chunks = [], isRecording = false;
-    micBtn.onclick = async () => {
-      if (!isRecording) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        mediaRecorder = new MediaRecorder(stream);
-        chunks = [];
-        mediaRecorder.ondataavailable = e => chunks.push(e.data);
-        mediaRecorder.onstop = async () => {
-          const blob = new Blob(chunks, { type: "audio/webm" });
-          const fd = new FormData();
-          fd.append("user_id", USER_ID);
-          fd.append("audio", blob, "voice.webm");
-          addMsg("🎤 Voice note bheja...", "user");
-          const res = await fetch("/voice", { method: "POST", body: fd });
-          const data = await res.json();
-          addMsg(`(Heard: "${data.transcript}")\n\n${data.reply}`, "bot", `${data.latency_ms}ms | ${data.cost_paise}p`);
-          refreshProfile();
-        };
-        mediaRecorder.start();
-        isRecording = true;
-        micBtn.classList.add("recording");
-      } else {
-        mediaRecorder.stop();
-        isRecording = false;
-        micBtn.classList.remove("recording");
-      }
-    };
-
-    refreshProfile();
-  </script>
+  <script src="/static/app.js"></script>
 </body>
 </html>
