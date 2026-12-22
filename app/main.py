@@ -38,7 +38,7 @@ from app.db import (
     update_session_meta,
 )
 from app.guardrails import check_input_guardrail
-from app.tts import close_tts_client, synthesize_speech
+from app.tts import close_tts_client, synthesize_speech_detailed
 
 app = FastAPI(title="BhashaCoach API")
 
@@ -456,14 +456,12 @@ async def tts_endpoint(
         gender = gender or profile.get("voice_gender", "female")
 
     try:
-        tts_t0 = time.perf_counter()
-        audio_bytes, media_type, engine_name, fallback_reason = await synthesize_speech(
+        tts_res = await synthesize_speech_detailed(
             text=req.text,
             language_pref=lang,
             voice_gender=gender,
             speed=req.speed,
         )
-        tts_ms = int((time.perf_counter() - tts_t0) * 1000)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -471,15 +469,19 @@ async def tts_endpoint(
 
     total_ms = int((time.perf_counter() - t0) * 1000)
     headers = {
-        "X-TTS-Engine": engine_name,
-        "Server-Timing": f"db;dur={db_ms}, tts;dur={tts_ms}, total;dur={total_ms}",
+        "X-TTS-Engine": tts_res["engine"],
+        "X-TTS-Script-Mode": tts_res["script_mode"],
+        "Server-Timing": (
+            f"db;dur={db_ms}, norm;dur={tts_res['norm_ms']}, "
+            f"synth;dur={tts_res['synth_ms']}, total;dur={total_ms}"
+        ),
     }
-    if fallback_reason:
-        headers["X-TTS-Fallback-Reason"] = fallback_reason
+    if tts_res["fallback_reason"]:
+        headers["X-TTS-Fallback-Reason"] = tts_res["fallback_reason"]
 
     return Response(
-        content=audio_bytes,
-        media_type=media_type,
+        content=tts_res["audio_bytes"],
+        media_type=tts_res["media_type"],
         headers=headers,
     )
 
