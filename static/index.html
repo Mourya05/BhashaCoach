@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>BhashaCoach — Hinglish AI Tutor</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { background: #0d0d12; color: #f1f1f5; display: flex; justify-content: center; height: 100dvh; }
+    .app { width: 100%; max-width: 440px; display: flex; flex-direction: column; height: 100%; background: #14141c; border-left: 1px solid #262636; border-right: 1px solid #262636; }
+    header { padding: 12px 14px; background: #1b1b26; border-bottom: 1px solid #2a2a3d; display: flex; justify-content: space-between; align-items: center; }
+    header h1 { font-size: 16px; color: #c084fc; }
+    .stats { font-size: 11px; color: #a1a1b5; display: flex; gap: 8px; }
+    .badge { background: #262638; padding: 3px 7px; border-radius: 10px; color: #e2e8f0; }
+    .chat { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+    .msg { max-width: 85%; padding: 10px 12px; border-radius: 14px; font-size: 14px; line-height: 1.45; white-space: pre-wrap; }
+    .user { align-self: flex-end; background: #7c3aed; color: #fff; border-bottom-right-radius: 4px; }
+    .bot { align-self: flex-start; background: #222230; color: #f1f1f5; border-bottom-left-radius: 4px; }
+    .meta { font-size: 10px; color: #94a3b8; margin-top: 5px; display: flex; gap: 8px; flex-wrap: wrap; }
+    .chips { display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto; background: #181822; border-top: 1px solid #262636; }
+    .chip { background: #262638; color: #ddd6fe; border: 1px solid #3b3b54; border-radius: 14px; padding: 5px 10px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+    .input-bar { display: flex; gap: 8px; padding: 10px; background: #1b1b26; border-top: 1px solid #2a2a3d; }
+    input { flex: 1; background: #0f0f16; color: #fff; border: 1px solid #32324a; border-radius: 20px; padding: 10px 14px; font-size: 14px; outline: none; }
+    button { background: #7c3aed; color: #fff; border: none; border-radius: 20px; padding: 0 14px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button.mic { background: #262638; padding: 0 12px; }
+    button.mic.recording { background: #dc2626; }
+    button:disabled { opacity: 0.5; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>BhashaCoach</h1>
+      <div class="stats">
+        <span class="badge" id="lvl">Lvl 1</span>
+        <span class="badge" id="cost">₹0.00</span>
+      </div>
+    </header>
+
+    <div class="chat" id="chat">
+      <div class="msg bot">Namaste! Main BhashaCoach hoon. Aaj kya seekhna hai — Tenses, Interview Intro, ya Excel basics?</div>
+    </div>
+
+    <div class="chips">
+      <button class="chip" onclick="sendQuick('Sir mujhe tense smjh nhi aa rha')">Tenses seekho</button>
+      <button class="chip" onclick="sendQuick('Kal interview hai, self intro sikhao')">Interview Intro</button>
+      <button class="chip" onclick="sendQuick('Excel me SUM aur VLOOKUP batao')">Excel Basics</button>
+      <button class="chip" onclick="sendQuick('Ready hoon, tenses ka quiz lo')">3Q Quiz lo</button>
+    </div>
+
+    <div class="input-bar">
+      <button class="mic" id="micBtn" title="Record voice note">🎤</button>
+      <input id="msgInput" placeholder="Hinglish mein likho..." onkeydown="if(event.key==='Enter') sendMsg()" />
+      <button id="sendBtn" onclick="sendMsg()">Send</button>
+    </div>
+  </div>
+
+  <script>
+    const USER_ID = "demo_user";
+    const chat = document.getElementById("chat");
+    const input = document.getElementById("msgInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const micBtn = document.getElementById("micBtn");
+
+    function addMsg(text, cls, meta = "") {
+      const div = document.createElement("div");
+      div.className = "msg " + cls;
+      div.textContent = text;
+      if (meta) {
+        const m = document.createElement("div");
+        m.className = "meta";
+        m.textContent = meta;
+        div.appendChild(m);
+      }
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    async function refreshProfile() {
+      const res = await fetch(`/profile/${USER_ID}`);
+      const data = await res.json();
+      document.getElementById("lvl").textContent = `Lvl ${data.profile.skill_level}`;
+      document.getElementById("cost").textContent = `${data.profile.total_cost_paise.toFixed(2)}p`;
+    }
+
+    function sendQuick(text) {
+      input.value = text;
+      sendMsg();
+    }
+
+    async function sendMsg() {
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      addMsg(text, "user");
+      sendBtn.disabled = true;
+      try {
+        const res = await fetch("/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_id: USER_ID, message: text })
+        });
+        const data = await res.json();
+        const tools = data.tools_called?.length ? `tools: ${data.tools_called.join(", ")}` : "no tools";
+        const guard = data.guardrail_triggered ? ` | guard: ${data.guardrail_triggered}` : "";
+        addMsg(data.reply, "bot", `${data.latency_ms}ms | ${data.cost_paise}p | ${data.word_count}w | ${tools}${guard}`);
+        refreshProfile();
+      } catch (e) {
+        addMsg("Network error. Dobara try karo.", "bot");
+      } finally {
+        sendBtn.disabled = false;
+        input.focus();
+      }
+    }
+
+    // Voice note recording
+    let mediaRecorder, chunks = [], isRecording = false;
+    micBtn.onclick = async () => {
+      if (!isRecording) {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream);
+        chunks = [];
+        mediaRecorder.ondataavailable = e => chunks.push(e.data);
+        mediaRecorder.onstop = async () => {
+          const blob = new Blob(chunks, { type: "audio/webm" });
+          const fd = new FormData();
+          fd.append("user_id", USER_ID);
+          fd.append("audio", blob, "voice.webm");
+          addMsg("🎤 Voice note bheja...", "user");
+          const res = await fetch("/voice", { method: "POST", body: fd });
+          const data = await res.json();
+          addMsg(`(Heard: "${data.transcript}")\n\n${data.reply}`, "bot", `${data.latency_ms}ms | ${data.cost_paise}p`);
+          refreshProfile();
+        };
+        mediaRecorder.start();
+        isRecording = true;
+        micBtn.classList.add("recording");
+      } else {
+        mediaRecorder.stop();
+        isRecording = false;
+        micBtn.classList.remove("recording");
+      }
+    };
+
+    refreshProfile();
+  </script>
+</body>
+</html>

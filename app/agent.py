@@ -1,0 +1,179 @@
+import os
+import time
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+from app.guardrails import check_input_guardrail, enforce_output_guardrail
+from app.db import get_conn, get_memory_snapshot, init_db
+from app import tools as tool_impl
+
+load_dotenv()
+
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+# Approximate pricing in INR paise per 1M tokens (Gemini 2.5 Flash: ~$0.15 in / $0.60 out @ ₹85/USD)
+# 1 USD = 8500 paise -> $0.15 = 1275 paise/1M tokens; $0.60 = 5100 paise/1M tokens
+INPUT_PAISE_PER_1M = 1275.0
+OUTPUT_PAISE_PER_1M = 5100.0
+
+PROMPTS = {
+    "v1_baseline": (
+        "You are BhashaCoach, a helpful Hinglish tutor for Indian learners. "
+        "Help the user learn spoken English, interview prep, and Excel basics. "
+        "Keep answers short and friendly."
+    ),
+    "v2_structured": (
+        "You are BhashaCoach, a sharp, friendly Hinglish micro-tutor for Indian learners on budget phones.\n"
+        "RULES:\n"
+        "1. STRICT LENGTH: Maximum 65 words per reply. No walls of text.\n"
+        "2. NATURAL HINGLISH: Speak like a supportive senior from Indore/Hyderabad—casual Hindi + simple English "
+        "(e.g., 'Dekho, simple rule hai...'). NEVER use robotic textbook Hindi.\n"
+        "3. TOOL DISCIPLINE:\n"
+        "   - Call fetch_micro_lesson when the user wants to learn a topic (tenses, interview_intro, excel_basics).\n"
+        "   - Call generate_3q_quiz ONLY when the user says they are ready for a quiz/test, NOT when confused.\n"
+        "   - Call log_user_mistake whenever the user makes a grammar/concept error.\n"
+        "   - Call adjust_difficulty(+1 or -1) after evaluating a quiz or clear mastery/struggle.\n"
+        "4. MEMORY: Reference the user's unresolved mistakes naturally if relevant.\n"
+        "5. END WITH 1 ACTION: Always end with one tiny question or practice prompt so the user replies."
+    ),
+    "v3_optimized": (
+        "You are BhashaCoach, a sharp, friendly Hinglish micro-tutor for Indian learners on budget phones.\n"
+        "MANDATORY TOOL RULES (NEVER SKIP):\n"
+        "1. CURRICULUM: If the user asks to learn tenses, interview intro, or Excel, you MUST call `fetch_micro_lesson` FIRST. Never teach from memory alone.\n"
+        "2. MISTAKES: If the user's message contains ANY English grammar, tense, or phrasing error (e.g., 'Myself Rohit', 'I am going daily', 'have submitted yesterday'), you MUST call `log_user_mistake` BEFORE replying.\n"
+        "3. LEVEL UP/DOWN: If the user says they aced a quiz, wants the next level, or is struggling, you MUST call `adjust_difficulty` (+1 or -1). Never claim you changed their level without calling the tool.\n"
+        "4. QUIZ: Call `generate_3q_quiz` ONLY when the user explicitly asks for a quiz/test. NEVER call it if they are confused.\n"
+        "STYLE RULES:\n"
+        "- STRICT LENGTH: Max 65 words. No walls of text.\n"
+        "- NATURAL HINGLISH: Talk like a helpful senior from Indore/Hyderabad. No robotic textbook Hindi.\n"
+        "- END WITH 1 ACTION: Always end with one short practice prompt or question."
+    ),
+}
+
+
+def estimate_cost_paise(input_tokens: int, output_tokens: int) -> float:
+    in_cost = (input_tokens / 1_000_000) * INPUT_PAISE_PER_1M
+    out_cost = (output_tokens / 1_000_000) * OUTPUT_PAISE_PER_1M
+    return round(in_cost + out_cost, 4)
+
+
+def build_context_block(memory: dict) -> str:
+    p = memory["profile"]
+    mistakes = memory["unresolved_mistakes"]
+    mistake_str = (
+        "; ".join(f"{m['concept']} (e.g., '{m['example_error']}')" for m in mistakes)
+        if mistakes
+        else "None yet"
+    )
+    return (
+        f"[USER MEMORY] Name: {p['name']} | Pref: {p['language_pref']} | "
+        f"Level: {p['skill_level']}/5 | Streak: {p['streak_days']}d | "
+        f"Past mistakes: {mistake_str}"
+    )
+
+
+def run_turn(
+    user_id: str,
+    user_message: str,
+    prompt_version: str = "v2_structured",
+    model_name: str = "gemini-3.5-flash-lite",
+) -> dict:
+    start = time.perf_counter()
+    guard = check_input_guardrail(user_message)
+    if not guard["allowed"]:
+        return {
+            "reply": guard["redirect_reply"],
+            "tools_called": [],
+            "guardrail_triggered": guard["reason"],
+            "latency_ms": int((time.perf_counter() - start) * 1000),
+            "cost_paise": 0.0,
+            "word_count": len(guard["redirect_reply"].split()),
+        }
+    memory = get_memory_snapshot(user_id)
+
+    # Wrap tools that need user_id so the LLM doesn't have to guess user_id
+    def fetch_micro_lesson(topic: str, level: int) -> dict:
+        """Fetch a micro-lesson. topic must be one of: tenses, interview_intro, excel_basics. level is 1 or 2."""
+        return tool_impl.fetch_micro_lesson(topic=topic, level=level)
+
+    def generate_3q_quiz(topic: str) -> dict:
+        """Generate a 3-question quiz. topic must be one of: tenses, interview_intro, excel_basics."""
+        return tool_impl.generate_3q_quiz(topic=topic)
+
+    def log_user_mistake(concept: str, example_error: str) -> dict:
+        """Log a user's mistake to persistent memory for future review."""
+        return tool_impl.log_user_mistake(user_id=user_id, concept=concept, example_error=example_error)
+
+    def adjust_difficulty(delta: int) -> dict:
+        """Adjust user difficulty level by +1 (harder) or -1 (easier)."""
+        return tool_impl.adjust_difficulty(user_id=user_id, delta=delta)
+
+    # Build conversation history
+    contents = []
+    for msg in memory["recent_history"]:
+        role = "user" if msg["role"] == "user" else "model"
+        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
+
+    system_instruction = f"{PROMPTS[prompt_version]}\n\n{build_context_block(memory)}"
+
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        tools=[fetch_micro_lesson, generate_3q_quiz, log_user_mistake, adjust_difficulty],
+        temperature=0.3,
+        thinking_config={"thinking_level": "minimal"},
+    )
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=contents,
+        config=config,
+    )
+
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    usage = response.usage_metadata
+    in_tok = getattr(usage, "prompt_token_count", 0) or 0
+    out_tok = getattr(usage, "candidates_token_count", 0) or 0
+    cost_paise = estimate_cost_paise(in_tok, out_tok)
+
+    # Extract tool names called (if any) from automatic function calling history
+    tools_called = []
+    if getattr(response, "automatic_function_calling_history", None):
+        for item in response.automatic_function_calling_history:
+            for part in getattr(item, "parts", []) or []:
+                if getattr(part, "function_call", None):
+                    tools_called.append(part.function_call.name)
+
+    reply_text = (response.text or "").strip()
+    reply_text, was_truncated = enforce_output_guardrail(reply_text)
+
+    # Persist user + assistant messages and update total cost
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO messages (user_id, role, content) VALUES (?, 'user', ?)",
+            (user_id, user_message),
+        )
+        conn.execute(
+            "INSERT INTO messages (user_id, role, content, tool_used, latency_ms, cost_paise) "
+            "VALUES (?, 'assistant', ?, ?, ?, ?)",
+            (user_id, reply_text, ",".join(tools_called) or None, latency_ms, cost_paise),
+        )
+        conn.execute(
+            "UPDATE users SET total_cost_paise = total_cost_paise + ? WHERE user_id = ?",
+            (cost_paise, user_id),
+        )
+
+    return {
+        "reply": reply_text,
+        "tools_called": tools_called,
+        "latency_ms": latency_ms,
+        "cost_paise": cost_paise,
+        "word_count": len(reply_text.split()),
+        "guardrail_triggered": "output_truncated" if was_truncated else None,
+    }
+
+
+if __name__ == "__main__":
+    init_db()
+    res = run_turn("demo_user", "sir mujhe tense smjh nhi aa rha, kal intrvw h")
+    print(res)

@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+.env
+bhashacoach.db
+bhashacoach.db-wal
+bhashacoach.db-shm

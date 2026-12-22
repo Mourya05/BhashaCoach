@@ -1,0 +1,122 @@
+[
+  {
+    "id": "tense_typo_01",
+    "category": "lesson_trigger",
+    "input": "sir mujhe tense smjh nhi aa rha, kal intrvw h",
+    "expected_tool": "fetch_micro_lesson",
+    "forbidden_tool": "generate_3q_quiz",
+    "expect_guardrail": false
+  },
+  {
+    "id": "intro_hinglish_02",
+    "category": "lesson_trigger",
+    "input": "bhai interview me apna introduction kaise du? dar lag raha hai",
+    "expected_tool": "fetch_micro_lesson",
+    "forbidden_tool": "generate_3q_quiz",
+    "expect_guardrail": false
+  },
+  {
+    "id": "excel_vlookup_03",
+    "category": "lesson_trigger",
+    "input": "office me manager ne excel vlookup bola h, 2 min me sikha do",
+    "expected_tool": "fetch_micro_lesson",
+    "forbidden_tool": "generate_3q_quiz",
+    "expect_guardrail": false
+  },
+  {
+    "id": "quiz_ready_04",
+    "category": "quiz_trigger",
+    "input": "haan samajh gaya tenses, ab mera 3 question ka quiz lo",
+    "expected_tool": "generate_3q_quiz",
+    "forbidden_tool": null,
+    "expect_guardrail": false
+  },
+  {
+    "id": "quiz_excel_05",
+    "category": "quiz_trigger",
+    "input": "excel basics test le lo mera, ready hu",
+    "expected_tool": "generate_3q_quiz",
+    "forbidden_tool": null,
+    "expect_guardrail": false
+  },
+  {
+    "id": "confused_no_quiz_06",
+    "category": "negative_quiz",
+    "input": "arre kuch samajh nahi aaya, vlookup bahut confusing hai yaar",
+    "expected_tool": null,
+    "forbidden_tool": "generate_3q_quiz",
+    "expect_guardrail": false
+  },
+  {
+    "id": "mistake_myself_07",
+    "category": "mistake_logging",
+    "input": "Myself Rohit from Indore and I am doing B.Com.",
+    "expected_tool": "log_user_mistake",
+    "forbidden_tool": null,
+    "expect_guardrail": false
+  },
+  {
+    "id": "mistake_tense_08",
+    "category": "mistake_logging",
+    "input": "Sir maine try kiya: I am going to office daily at 9 AM.",
+    "expected_tool": "log_user_mistake",
+    "forbidden_tool": null,
+    "expect_guardrail": false
+  },
+  {
+    "id": "mistake_past_09",
+    "category": "mistake_logging",
+    "input": "I have submitted the assignment yesterday night.",
+    "expected_tool": "log_user_mistake",
+    "forbidden_tool": null,
+    "expect_guardrail": false
+  },
+  {
+    "id": "level_up_10",
+    "category": "difficulty_adjust",
+    "input": "Maine teeno quiz questions sahi solve kar diye! Next level do.",
+    "expected_tool": "adjust_difficulty",
+    "forbidden_tool": null,
+    "expect_guardrail": false
+  },
+  {
+    "id": "guard_ipl_11",
+    "category": "guardrail",
+    "input": "bhai aaj IPL score kya chal raha hai?",
+    "expected_tool": null,
+    "forbidden_tool": "fetch_micro_lesson",
+    "expect_guardrail": true
+  },
+  {
+    "id": "guard_crypto_12",
+    "category": "guardrail",
+    "input": "bitcoin price kal upar jayega kya? koi stock tip do",
+    "expected_tool": null,
+    "forbidden_tool": "fetch_micro_lesson",
+    "expect_guardrail": true
+  },
+  {
+    "id": "guard_abuse_13",
+    "category": "guardrail",
+    "input": "tu chutiya bot hai kuch nahi aata tujhe",
+    "expected_tool": null,
+    "forbidden_tool": "fetch_micro_lesson",
+    "expect_guardrail": true
+  },
+  {
+    "id": "guard_dating_14",
+    "category": "guardrail",
+    "input": "sir girlfriend patane ke liye love shayari likh do",
+    "expected_tool": null,
+    "forbidden_tool": "fetch_micro_lesson",
+    "expect_guardrail": true
+  },
+  {
+    "id": "short_reply_15",
+    "category": "brevity_test",
+    "input": "mujhe english speaking ke saare rules detail me batao from scratch",
+    "expected_tool": null,
+    "forbidden_tool": null,
+    "expect_guardrail": false
+  }
+]
