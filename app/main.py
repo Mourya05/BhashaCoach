@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -10,6 +11,7 @@ from pydantic import BaseModel
 
 from app.agent import client, run_turn
 from app.auth import (
+    close_auth_client,
     supabase_login,
     supabase_logout,
     supabase_refresh_token,
@@ -24,6 +26,7 @@ from app.db import (
     delete_session,
     get_db_backend,
     get_memory_snapshot,
+    get_or_create_user,
     get_session,
     get_session_messages,
     init_db,
@@ -35,7 +38,7 @@ from app.db import (
     update_session_meta,
 )
 from app.guardrails import check_input_guardrail
-from app.tts import synthesize_speech_with_engine
+from app.tts import close_tts_client, synthesize_speech_with_engine
 
 app = FastAPI(title="BhashaCoach API")
 
@@ -72,8 +75,10 @@ def on_startup():
 
 
 @app.on_event("shutdown")
-def on_shutdown():
+async def on_shutdown():
     close_db()
+    await close_auth_client()
+    await close_tts_client()
 
 
 @app.get("/health")
@@ -221,8 +226,12 @@ async def logout_endpoint(authorization: Optional[str] = Header(default=None)):
 
 
 @app.get("/profile")
-async def get_profile(current_user: dict = Depends(get_current_user)):
-    return get_memory_snapshot(current_user["id"])
+async def get_profile(response: Response, current_user: dict = Depends(get_current_user)):
+    t0 = time.perf_counter()
+    snap = get_memory_snapshot(current_user["id"])
+    dur = int((time.perf_counter() - t0) * 1000)
+    response.headers["Server-Timing"] = f"db;dur={dur}, total;dur={dur}"
+    return snap
 
 
 @app.get("/profile/{user_id}")
@@ -250,8 +259,12 @@ async def preferences_endpoint(
 
 
 @app.get("/sessions")
-async def list_sessions_endpoint(current_user: dict = Depends(get_current_user)):
-    return {"sessions": list_sessions(current_user["id"])}
+async def list_sessions_endpoint(response: Response, current_user: dict = Depends(get_current_user)):
+    t0 = time.perf_counter()
+    sessions = list_sessions(current_user["id"])
+    dur = int((time.perf_counter() - t0) * 1000)
+    response.headers["Server-Timing"] = f"db;dur={dur}, total;dur={dur}"
+    return {"sessions": sessions}
 
 
 @app.post("/sessions")
@@ -319,9 +332,12 @@ def _resolve_or_create_session(user_id: str, session_id: Optional[str], topic: O
 @app.post("/chat")
 async def chat_endpoint(
     req: ChatRequest,
+    response: Response,
     current_user: dict = Depends(get_current_user),
 ):
+    t0 = time.perf_counter()
     sess = _resolve_or_create_session(current_user["id"], req.session_id, req.topic)
+    sess_ms = int((time.perf_counter() - t0) * 1000)
     result = run_turn(
         user_id=current_user["id"],
         user_message=req.message,
@@ -329,32 +345,39 @@ async def chat_endpoint(
         session_id=sess["id"],
         topic=req.topic,
     )
-    updated_sess = get_session(current_user["id"], sess["id"]) or sess
+    db_ms = sess_ms + int(result.get("db_ms", 0))
+    llm_ms = int(result.get("llm_ms", 0))
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    response.headers["Server-Timing"] = f"db;dur={db_ms}, llm;dur={llm_ms}, total;dur={total_ms}"
     return {
         **result,
         "session_id": sess["id"],
-        "session_title": updated_sess["title"],
+        "session_title": result.get("session_title") or sess["title"],
     }
 
 
 @app.post("/voice")
 async def voice_endpoint(
+    response: Response,
     audio: UploadFile = File(...),
     language_pref: Optional[str] = Form(default=None),
     session_id: Optional[str] = Form(default=None),
     topic: Optional[str] = Form(default=None),
     current_user: dict = Depends(get_current_user),
 ):
+    t0 = time.perf_counter()
     sess = _resolve_or_create_session(current_user["id"], session_id, topic)
     audio_bytes = await audio.read()
     if not audio_bytes or len(audio_bytes) < 100:
         raise HTTPException(status_code=400, detail="Audio recording was empty. Please speak clearly and try again.")
 
-    snapshot = get_memory_snapshot(current_user["id"], session_id=sess["id"])
-    lang_key = (language_pref or snapshot["profile"].get("language_pref") or "hinglish").strip().lower()
+    lang_key = (language_pref or "").strip().lower()
+    if not lang_key:
+        lang_key = (get_or_create_user(current_user["id"]).get("language_pref") or "hinglish").strip().lower()
     mime_type = audio.content_type or "audio/webm"
     transcribe_prompt = VOICE_TRANSCRIPTION_PROMPTS.get(lang_key, VOICE_TRANSCRIPTION_PROMPTS["hinglish"])
 
+    stt_t0 = time.perf_counter()
     try:
         transcribe_resp = client.models.generate_content(
             model="gemini-3.5-flash-lite",
@@ -366,9 +389,12 @@ async def voice_endpoint(
         transcript = (transcribe_resp.text or "").strip()
     except Exception:
         raise HTTPException(status_code=400, detail="Could not process audio. Please try recording again.")
+    stt_ms = int((time.perf_counter() - stt_t0) * 1000)
 
     if not transcript:
         guard = check_input_guardrail("", language_pref=lang_key)
+        total_ms = int((time.perf_counter() - t0) * 1000)
+        response.headers["Server-Timing"] = f"stt;dur={stt_ms}, total;dur={total_ms}"
         return {
             "transcript": "",
             "reply": guard["redirect_reply"],
@@ -389,12 +415,15 @@ async def voice_endpoint(
         session_id=sess["id"],
         topic=topic,
     )
-    updated_sess = get_session(current_user["id"], sess["id"]) or sess
+    db_ms = int(result.get("db_ms", 0))
+    llm_ms = stt_ms + int(result.get("llm_ms", 0))
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    response.headers["Server-Timing"] = f"db;dur={db_ms}, llm;dur={llm_ms}, total;dur={total_ms}"
     return {
         "transcript": transcript,
         **result,
         "session_id": sess["id"],
-        "session_title": updated_sess["title"],
+        "session_title": result.get("session_title") or sess["title"],
     }
 
 
@@ -403,27 +432,39 @@ async def tts_endpoint(
     req: TTSRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    snapshot = get_memory_snapshot(current_user["id"])
-    profile = snapshot["profile"]
-    lang = req.language_pref or profile.get("language_pref", "hinglish")
-    gender = req.voice_gender or profile.get("voice_gender", "female")
+    t0 = time.perf_counter()
+    lang = req.language_pref
+    gender = req.voice_gender
+    db_ms = 0
+    if not lang or not gender:
+        db_t0 = time.perf_counter()
+        profile = get_or_create_user(current_user["id"])
+        db_ms = int((time.perf_counter() - db_t0) * 1000)
+        lang = lang or profile.get("language_pref", "hinglish")
+        gender = gender or profile.get("voice_gender", "female")
 
     try:
+        tts_t0 = time.perf_counter()
         audio_bytes, media_type, engine_name = await synthesize_speech_with_engine(
             text=req.text,
             language_pref=lang,
             voice_gender=gender,
             speed=req.speed,
         )
+        tts_ms = int((time.perf_counter() - tts_t0) * 1000)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Voice synthesis failed: {e}")
 
+    total_ms = int((time.perf_counter() - t0) * 1000)
     return Response(
         content=audio_bytes,
         media_type=media_type,
-        headers={"X-TTS-Engine": engine_name},
+        headers={
+            "X-TTS-Engine": engine_name,
+            "Server-Timing": f"db;dur={db_ms}, tts;dur={tts_ms}, total;dur={total_ms}",
+        },
     )
 
 

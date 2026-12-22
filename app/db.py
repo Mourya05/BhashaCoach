@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -24,6 +25,9 @@ TOPIC_DEFAULT_TITLES = {
 
 _pg_pool: Any = None
 _pg_pool_url: str | None = None
+
+_SYNC_CACHE_MAX = 1000
+_sync_cache: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
 
 
 def get_db_backend() -> str:
@@ -62,14 +66,14 @@ def _get_pg_pool() -> Any:
         conninfo=pg_url,
         min_size=1,
         max_size=5,
-        max_idle=60,
+        max_idle=45,
+        max_lifetime=300,
         reconnect_timeout=15,
         kwargs={
             "row_factory": dict_row,
             "prepare_threshold": None,
             "connect_timeout": 10,
         },
-        check=ConnectionPool.check_connection,
     )
     _pg_pool_url = pg_url
     return _pg_pool
@@ -122,22 +126,45 @@ def _tx():
             conn.close()
 
 
+def _run_with_pg_retry(fn):
+    if get_db_backend() != "postgres":
+        return fn()
+    import psycopg  # pyrefly: ignore[missing-import]
+
+    for attempt in range(2):
+        try:
+            return fn()
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            if attempt == 1:
+                raise
+            close_db()
+
+
 def _execute(sql: str, params: tuple | list = ()) -> int:
-    with _tx() as (conn, backend):
-        cur = conn.execute(_adapt_sql(sql, backend), params)
-        return cur.rowcount if cur.rowcount is not None else 0
+    def _op():
+        with _tx() as (conn, backend):
+            cur = conn.execute(_adapt_sql(sql, backend), params)
+            return cur.rowcount if cur.rowcount is not None else 0
+
+    return _run_with_pg_retry(_op)
 
 
 def _fetchone(sql: str, params: tuple | list = ()) -> dict | None:
-    with _tx() as (conn, backend):
-        row = conn.execute(_adapt_sql(sql, backend), params).fetchone()
-        return _normalize_row(row)
+    def _op():
+        with _tx() as (conn, backend):
+            row = conn.execute(_adapt_sql(sql, backend), params).fetchone()
+            return _normalize_row(row)
+
+    return _run_with_pg_retry(_op)
 
 
 def _fetchall(sql: str, params: tuple | list = ()) -> list[dict]:
-    with _tx() as (conn, backend):
-        rows = conn.execute(_adapt_sql(sql, backend), params).fetchall()
-        return [_normalize_row(r) for r in rows if r is not None]
+    def _op():
+        with _tx() as (conn, backend):
+            rows = conn.execute(_adapt_sql(sql, backend), params).fetchall()
+            return [_normalize_row(r) for r in rows if r is not None]
+
+    return _run_with_pg_retry(_op)
 
 
 def ping_db() -> str:
@@ -336,63 +363,101 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mistakes_user_resolved ON mistakes(user_id, resolved, id DESC)")
 
 
-def get_or_create_user(user_id: str) -> dict:
+def _get_or_create_user_conn(conn: Any, backend: str, user_id: str) -> dict:
     today = date.today().isoformat()
-    row = _fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    row = conn.execute(_adapt_sql("SELECT * FROM users WHERE user_id = ?", backend), (user_id,)).fetchone()
     if not row:
-        _execute(
-            "INSERT INTO users (user_id, name, last_active) VALUES (?, ?, ?)",
+        conn.execute(
+            _adapt_sql("INSERT INTO users (user_id, name, last_active) VALUES (?, ?, ?)", backend),
             (user_id, user_id, today),
         )
-        row = _fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    return _sanitize_user(row)
+        row = conn.execute(_adapt_sql("SELECT * FROM users WHERE user_id = ?", backend), (user_id,)).fetchone()
+    return _sanitize_user(_normalize_row(row))
 
 
-def sync_supabase_user(user_id: str, email: str = "", name: str = "") -> dict:
-    """Ensures a Supabase user exists in the database and updates their daily streak."""
+def get_or_create_user(user_id: str) -> dict:
+    def _op():
+        with _tx() as (conn, backend):
+            return _get_or_create_user_conn(conn, backend, user_id)
+
+    return _run_with_pg_retry(_op)
+
+
+def sync_supabase_user(user_id: str, email: str = "", name: str = "", force: bool = False) -> dict | None:
+    """Ensures a Supabase user exists in the database and updates their daily streak (cached per day)."""
     today = date.today()
     today_iso = today.isoformat()
-    display_name = (name or "").strip() or (email.split("@")[0] if "@" in email else "Learner")
+    clean_email = (email or "").strip()
+    clean_name = (name or "").strip()
 
-    row = _fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    if not row:
-        _execute(
-            """
-            INSERT INTO users (user_id, name, email, language_pref, goal, voice_gender, skill_level, xp, streak_days, last_active)
-            VALUES (?, ?, ?, 'hinglish', 'interview_intro', 'female', 1, 0, 1, ?)
-            """,
-            (user_id, display_name, email, today_iso),
-        )
-        created = _fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
-        profile = _sanitize_user(created)
-        profile["level_progress"] = get_level_progress(profile["xp"])
-        return profile
+    if not force:
+        cached = _sync_cache.get(user_id)
+        if cached == (today_iso, clean_name, clean_email):
+            _sync_cache.move_to_end(user_id)
+            return None
 
-    last_active_str = row.get("last_active")
-    streak = int(row.get("streak_days") or 1)
-    if last_active_str:
-        try:
-            last_active_date = date.fromisoformat(str(last_active_str))
-            if last_active_date == today:
-                pass
-            elif last_active_date == today - timedelta(days=1):
-                streak += 1
+    display_name = clean_name or (clean_email.split("@")[0] if "@" in clean_email else "Learner")
+
+    def _op():
+        with _tx() as (conn, backend):
+            row = _normalize_row(
+                conn.execute(_adapt_sql("SELECT * FROM users WHERE user_id = ?", backend), (user_id,)).fetchone()
+            )
+            if not row:
+                conn.execute(
+                    _adapt_sql(
+                        """
+                        INSERT INTO users (user_id, name, email, language_pref, goal, voice_gender, skill_level, xp, streak_days, last_active)
+                        VALUES (?, ?, ?, 'hinglish', 'interview_intro', 'female', 1, 0, 1, ?)
+                        """,
+                        backend,
+                    ),
+                    (user_id, display_name, clean_email, today_iso),
+                )
+                created = _normalize_row(
+                    conn.execute(_adapt_sql("SELECT * FROM users WHERE user_id = ?", backend), (user_id,)).fetchone()
+                )
+                profile = _sanitize_user(created)
+                profile["level_progress"] = get_level_progress(profile["xp"])
+                return profile
+
+            last_active_str = row.get("last_active")
+            streak = int(row.get("streak_days") or 1)
+            if last_active_str:
+                try:
+                    last_active_date = date.fromisoformat(str(last_active_str))
+                    if last_active_date == today:
+                        pass
+                    elif last_active_date == today - timedelta(days=1):
+                        streak += 1
+                    else:
+                        streak = 1
+                except ValueError:
+                    streak = 1
             else:
                 streak = 1
-        except ValueError:
-            streak = 1
-    else:
-        streak = 1
 
-    new_name = (name or "").strip() or row.get("name") or display_name
-    new_email = (email or "").strip() or row.get("email") or ""
-    _execute(
-        "UPDATE users SET name = ?, email = ?, streak_days = ?, last_active = ? WHERE user_id = ?",
-        (new_name, new_email, streak, today_iso, user_id),
-    )
-    updated = _fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    profile = _sanitize_user(updated)
-    profile["level_progress"] = get_level_progress(profile["xp"])
+            new_name = clean_name or row.get("name") or display_name
+            new_email = clean_email or row.get("email") or ""
+            conn.execute(
+                _adapt_sql(
+                    "UPDATE users SET name = ?, email = ?, streak_days = ?, last_active = ? WHERE user_id = ?",
+                    backend,
+                ),
+                (new_name, new_email, streak, today_iso, user_id),
+            )
+            updated = _normalize_row(
+                conn.execute(_adapt_sql("SELECT * FROM users WHERE user_id = ?", backend), (user_id,)).fetchone()
+            )
+            profile = _sanitize_user(updated)
+            profile["level_progress"] = get_level_progress(profile["xp"])
+            return profile
+
+    profile = _run_with_pg_retry(_op)
+    _sync_cache[user_id] = (today_iso, clean_name, clean_email)
+    _sync_cache.move_to_end(user_id)
+    if len(_sync_cache) > _SYNC_CACHE_MAX:
+        _sync_cache.popitem(last=False)
     return profile
 
 
@@ -482,28 +547,74 @@ def record_chat_turn(
     tools_called: list[str],
     latency_ms: int,
     cost_paise: float,
-) -> None:
+    xp_earned: int = 0,
+    new_session_title: str | None = None,
+) -> dict:
+    """Persists user+assistant messages, updates cost & XP, and touches session in ONE connection."""
     tool_str = ",".join(tools_called) or None
-    with _tx() as (conn, backend):
-        conn.execute(
-            _adapt_sql("INSERT INTO messages (user_id, session_id, role, content) VALUES (?, ?, 'user', ?)", backend),
-            (user_id, session_id, user_message),
-        )
-        conn.execute(
-            _adapt_sql(
-                "INSERT INTO messages (user_id, session_id, role, content, tool_used, latency_ms, cost_paise) "
-                "VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
-                backend,
-            ),
-            (user_id, session_id, reply_text, tool_str, latency_ms, float(cost_paise)),
-        )
-        conn.execute(
-            _adapt_sql(
-                "UPDATE users SET total_cost_paise = COALESCE(total_cost_paise, 0.0) + ? WHERE user_id = ?",
-                backend,
-            ),
-            (float(cost_paise), user_id),
-        )
+
+    def _op():
+        with _tx() as (conn, backend):
+            conn.execute(
+                _adapt_sql("INSERT INTO messages (user_id, session_id, role, content) VALUES (?, ?, 'user', ?)", backend),
+                (user_id, session_id, user_message),
+            )
+            conn.execute(
+                _adapt_sql(
+                    "INSERT INTO messages (user_id, session_id, role, content, tool_used, latency_ms, cost_paise) "
+                    "VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                    backend,
+                ),
+                (user_id, session_id, reply_text, tool_str, latency_ms, float(cost_paise)),
+            )
+            if backend == "postgres":
+                conn.execute(
+                    "UPDATE users SET total_cost_paise = COALESCE(total_cost_paise, 0.0) + %s, "
+                    "xp = GREATEST(0, COALESCE(xp, 0) + %s) WHERE user_id = %s",
+                    (float(cost_paise), int(xp_earned), user_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE users SET total_cost_paise = COALESCE(total_cost_paise, 0.0) + ?, "
+                    "xp = MAX(0, COALESCE(xp, 0) + ?) WHERE user_id = ?",
+                    (float(cost_paise), int(xp_earned), user_id),
+                )
+
+            if session_id:
+                if new_session_title:
+                    conn.execute(
+                        _adapt_sql(
+                            "UPDATE chat_sessions SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?",
+                            backend,
+                        ),
+                        (new_session_title.strip()[:60], user_id, session_id),
+                    )
+                else:
+                    conn.execute(
+                        _adapt_sql(
+                            "UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?",
+                            backend,
+                        ),
+                        (user_id, session_id),
+                    )
+
+            user_row = _normalize_row(
+                conn.execute(
+                    _adapt_sql(
+                        "SELECT xp, skill_level, streak_days, total_cost_paise FROM users WHERE user_id = ?",
+                        backend,
+                    ),
+                    (user_id,),
+                ).fetchone()
+            )
+            return {
+                "xp": int((user_row or {}).get("xp") or 0),
+                "skill_level": int((user_row or {}).get("skill_level") or 1),
+                "streak_days": int((user_row or {}).get("streak_days") or 1),
+                "total_cost_paise": float((user_row or {}).get("total_cost_paise") or 0.0),
+            }
+
+    return _run_with_pg_retry(_op)
 
 
 def resolve_mistake(user_id: str, mistake_id: int) -> dict:
@@ -548,23 +659,26 @@ def clear_chat_history(user_id: str) -> dict:
     return {"status": "cleared", "deleted_messages": deleted}
 
 
-def _migrate_legacy_messages(user_id: str, language_pref: str) -> None:
-    orphan = _fetchone(
-        "SELECT 1 AS has_orphan FROM messages WHERE user_id = ? AND session_id IS NULL LIMIT 1",
+def _migrate_legacy_messages_conn(conn: Any, backend: str, user_id: str, language_pref: str) -> None:
+    orphan = conn.execute(
+        _adapt_sql("SELECT 1 AS has_orphan FROM messages WHERE user_id = ? AND session_id IS NULL LIMIT 1", backend),
         (user_id,),
-    )
+    ).fetchone()
     if not orphan:
         return
     legacy_id = uuid.uuid4().hex
-    _execute(
-        """
-        INSERT INTO chat_sessions (id, user_id, title, topic, language_pref)
-        VALUES (?, ?, 'Previous Chat', 'general', ?)
-        """,
+    conn.execute(
+        _adapt_sql(
+            """
+            INSERT INTO chat_sessions (id, user_id, title, topic, language_pref)
+            VALUES (?, ?, 'Previous Chat', 'general', ?)
+            """,
+            backend,
+        ),
         (legacy_id, user_id, language_pref or "hinglish"),
     )
-    _execute(
-        "UPDATE messages SET session_id = ? WHERE user_id = ? AND session_id IS NULL",
+    conn.execute(
+        _adapt_sql("UPDATE messages SET session_id = ? WHERE user_id = ? AND session_id IS NULL", backend),
         (legacy_id, user_id),
     )
 
@@ -575,59 +689,80 @@ def create_session(
     language_pref: str | None = None,
     title: str | None = None,
 ) -> dict:
-    user = get_or_create_user(user_id)
-    topic_key = (topic or "general").strip().lower()
-    if topic_key not in TOPIC_DEFAULT_TITLES:
-        topic_key = "general"
-    lang = (language_pref or user.get("language_pref") or "hinglish").strip().lower()
-    if lang not in VALID_LANGUAGES:
-        lang = user.get("language_pref") or "hinglish"
-    session_title = (title or "").strip() or TOPIC_DEFAULT_TITLES.get(topic_key, "New Chat")
-    session_id = uuid.uuid4().hex
+    def _op():
+        with _tx() as (conn, backend):
+            user = _get_or_create_user_conn(conn, backend, user_id)
+            topic_key = (topic or "general").strip().lower()
+            if topic_key not in TOPIC_DEFAULT_TITLES:
+                topic_key = "general"
+            lang = (language_pref or user.get("language_pref") or "hinglish").strip().lower()
+            if lang not in VALID_LANGUAGES:
+                lang = user.get("language_pref") or "hinglish"
+            session_title = (title or "").strip() or TOPIC_DEFAULT_TITLES.get(topic_key, "New Chat")
+            session_id = uuid.uuid4().hex
 
-    _execute(
-        """
-        INSERT INTO chat_sessions (id, user_id, title, topic, language_pref)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (session_id, user_id, session_title[:60], topic_key, lang),
-    )
-    row = _fetchone("SELECT * FROM chat_sessions WHERE id = ?", (session_id,))
-    row["message_count"] = 0
-    row["last_message_preview"] = ""
-    return row
+            conn.execute(
+                _adapt_sql(
+                    """
+                    INSERT INTO chat_sessions (id, user_id, title, topic, language_pref)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    backend,
+                ),
+                (session_id, user_id, session_title[:60], topic_key, lang),
+            )
+            row = _normalize_row(
+                conn.execute(_adapt_sql("SELECT * FROM chat_sessions WHERE id = ?", backend), (session_id,)).fetchone()
+            )
+            row["message_count"] = 0
+            row["last_message_preview"] = ""
+            return row
+
+    return _run_with_pg_retry(_op)
 
 
-def list_sessions(user_id: str, limit: int = 30) -> list[dict]:
-    user = get_or_create_user(user_id)
-    _migrate_legacy_messages(user_id, user.get("language_pref", "hinglish"))
-    rows = _fetchall(
-        """
-        SELECT
-            s.id,
-            s.user_id,
-            s.title,
-            s.topic,
-            s.language_pref,
-            s.created_at,
-            s.updated_at,
-            (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.user_id = s.user_id) AS message_count,
-            (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.user_id = s.user_id ORDER BY m.id DESC LIMIT 1) AS last_content
-        FROM chat_sessions s
-        WHERE s.user_id = ?
-        ORDER BY s.updated_at DESC, s.created_at DESC, s.id DESC
-        LIMIT ?
-        """,
+def _list_sessions_conn(conn: Any, backend: str, user_id: str, language_pref: str, limit: int = 30) -> list[dict]:
+    _migrate_legacy_messages_conn(conn, backend, user_id, language_pref)
+    rows = conn.execute(
+        _adapt_sql(
+            """
+            SELECT
+                s.id,
+                s.user_id,
+                s.title,
+                s.topic,
+                s.language_pref,
+                s.created_at,
+                s.updated_at,
+                (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.user_id = s.user_id) AS message_count,
+                (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.user_id = s.user_id ORDER BY m.id DESC LIMIT 1) AS last_content
+            FROM chat_sessions s
+            WHERE s.user_id = ?
+            ORDER BY s.updated_at DESC, s.created_at DESC, s.id DESC
+            LIMIT ?
+            """,
+            backend,
+        ),
         (user_id, limit),
-    )
+    ).fetchall()
 
     sessions = []
-    for d in rows:
+    for raw in rows:
+        d = _normalize_row(raw)
         raw_preview = (d.pop("last_content", None) or "").replace("\n", " ").strip()
         d["message_count"] = int(d.get("message_count") or 0)
         d["last_message_preview"] = (raw_preview[:70] + "...") if len(raw_preview) > 70 else raw_preview
         sessions.append(d)
     return sessions
+
+
+def list_sessions(user_id: str, limit: int = 30) -> list[dict]:
+    def _op():
+        with _tx() as (conn, backend):
+            user = _get_or_create_user_conn(conn, backend, user_id)
+            return _list_sessions_conn(conn, backend, user_id, user.get("language_pref", "hinglish"), limit)
+
+    return _run_with_pg_retry(_op)
 
 
 def get_session(user_id: str, session_id: str) -> dict | None:
@@ -699,65 +834,147 @@ def delete_user(user_id: str) -> None:
     _execute("DELETE FROM users WHERE user_id = ?", (user_id,))
 
 
+def get_agent_context(user_id: str, session_id: str | None = None, recent_turns: int = 6) -> dict:
+    """Lightweight 1-connection context for run_turn (profile, top 5 mistakes, recent_history, session_title)."""
+    def _op():
+        with _tx() as (conn, backend):
+            user = _get_or_create_user_conn(conn, backend, user_id)
+            mistakes = [
+                _normalize_row(r)
+                for r in conn.execute(
+                    _adapt_sql(
+                        "SELECT id, concept, example_error FROM mistakes "
+                        "WHERE user_id = ? AND resolved = 0 ORDER BY id DESC LIMIT 5",
+                        backend,
+                    ),
+                    (user_id,),
+                ).fetchall()
+            ]
+            if session_id:
+                hist_rows = conn.execute(
+                    _adapt_sql(
+                        "SELECT role, content FROM messages "
+                        "WHERE user_id = ? AND session_id = ? ORDER BY id DESC LIMIT ?",
+                        backend,
+                    ),
+                    (user_id, session_id, recent_turns),
+                ).fetchall()
+                sess_row = conn.execute(
+                    _adapt_sql("SELECT title FROM chat_sessions WHERE user_id = ? AND id = ?", backend),
+                    (user_id, session_id),
+                ).fetchone()
+                sess_title = sess_row["title"] if sess_row else None
+            else:
+                hist_rows = conn.execute(
+                    _adapt_sql(
+                        "SELECT role, content FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                        backend,
+                    ),
+                    (user_id, recent_turns),
+                ).fetchall()
+                sess_title = None
+
+            history = [_normalize_row(r) for r in reversed(hist_rows)]
+            return {
+                "profile": user,
+                "unresolved_mistakes": mistakes,
+                "recent_history": history,
+                "session_title": sess_title,
+            }
+
+    return _run_with_pg_retry(_op)
+
+
 def get_memory_snapshot(user_id: str, recent_turns: int = 10, session_id: str | None = None) -> dict:
-    """Returns compressed user state + recent turns to keep prompt tokens low."""
-    user = get_or_create_user(user_id)
-    user["level_progress"] = get_level_progress(user["xp"])
-    unresolved = _fetchall(
-        "SELECT id, concept, example_error, created_at FROM mistakes "
-        "WHERE user_id = ? AND resolved = 0 ORDER BY id DESC LIMIT 20",
-        (user_id,),
-    )
-    resolved = _fetchall(
-        "SELECT id, concept, example_error, created_at FROM mistakes "
-        "WHERE user_id = ? AND resolved = 1 ORDER BY id DESC LIMIT 20",
-        (user_id,),
-    )
-    stats_row = _fetchone(
-        """
-        SELECT
-            (SELECT COUNT(*) FROM messages WHERE user_id = ? AND role = 'user') AS total_turns,
-            (SELECT COUNT(*) FROM mistakes WHERE user_id = ?) AS total_mistakes_logged,
-            (SELECT COUNT(*) FROM mistakes WHERE user_id = ? AND resolved = 1) AS mistakes_resolved,
-            (SELECT COUNT(*) FROM messages WHERE user_id = ? AND tool_used IS NOT NULL AND tool_used != '') AS tools_used_count
-        """,
-        (user_id, user_id, user_id, user_id),
-    )
-    if session_id:
-        history = _fetchall(
-            "SELECT role, content, tool_used, latency_ms, cost_paise, created_at "
-            "FROM messages WHERE user_id = ? AND session_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, session_id, recent_turns),
-        )
-    else:
-        history = _fetchall(
-            "SELECT role, content, tool_used, latency_ms, cost_paise, created_at "
-            "FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, recent_turns),
-        )
+    """Returns compressed user state + recent turns in a single connection."""
+    def _op():
+        with _tx() as (conn, backend):
+            user = _get_or_create_user_conn(conn, backend, user_id)
+            user["level_progress"] = get_level_progress(user["xp"])
 
-    for h in history:
-        h["cost_paise"] = float(h.get("cost_paise") or 0.0)
+            unresolved = [
+                _normalize_row(r)
+                for r in conn.execute(
+                    _adapt_sql(
+                        "SELECT id, concept, example_error, created_at FROM mistakes "
+                        "WHERE user_id = ? AND resolved = 0 ORDER BY id DESC LIMIT 20",
+                        backend,
+                    ),
+                    (user_id,),
+                ).fetchall()
+            ]
+            resolved = [
+                _normalize_row(r)
+                for r in conn.execute(
+                    _adapt_sql(
+                        "SELECT id, concept, example_error, created_at FROM mistakes "
+                        "WHERE user_id = ? AND resolved = 1 ORDER BY id DESC LIMIT 20",
+                        backend,
+                    ),
+                    (user_id,),
+                ).fetchall()
+            ]
+            stats_row = _normalize_row(
+                conn.execute(
+                    _adapt_sql(
+                        """
+                        SELECT
+                            (SELECT COUNT(*) FROM messages WHERE user_id = ? AND role = 'user') AS total_turns,
+                            (SELECT COUNT(*) FROM mistakes WHERE user_id = ?) AS total_mistakes_logged,
+                            (SELECT COUNT(*) FROM mistakes WHERE user_id = ? AND resolved = 1) AS mistakes_resolved,
+                            (SELECT COUNT(*) FROM messages WHERE user_id = ? AND tool_used IS NOT NULL AND tool_used != '') AS tools_used_count
+                        """,
+                        backend,
+                    ),
+                    (user_id, user_id, user_id, user_id),
+                ).fetchone()
+            )
+            if session_id:
+                hist_rows = conn.execute(
+                    _adapt_sql(
+                        "SELECT role, content, tool_used, latency_ms, cost_paise, created_at "
+                        "FROM messages WHERE user_id = ? AND session_id = ? ORDER BY id DESC LIMIT ?",
+                        backend,
+                    ),
+                    (user_id, session_id, recent_turns),
+                ).fetchall()
+            else:
+                hist_rows = conn.execute(
+                    _adapt_sql(
+                        "SELECT role, content, tool_used, latency_ms, cost_paise, created_at "
+                        "FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                        backend,
+                    ),
+                    (user_id, recent_turns),
+                ).fetchall()
 
-    stats = (
-        {k: int(v or 0) for k, v in stats_row.items()}
-        if stats_row
-        else {
-            "total_turns": 0,
-            "total_mistakes_logged": 0,
-            "mistakes_resolved": 0,
-            "tools_used_count": 0,
-        }
-    )
+            history = []
+            for r in reversed(hist_rows):
+                h = _normalize_row(r)
+                h["cost_paise"] = float(h.get("cost_paise") or 0.0)
+                history.append(h)
 
-    return {
-        "profile": user,
-        "unresolved_mistakes": unresolved,
-        "resolved_mistakes": resolved,
-        "stats": stats,
-        "recent_history": list(reversed(history)),
-        "sessions": list_sessions(user_id, limit=10),
-    }
+            stats = (
+                {k: int(v or 0) for k, v in stats_row.items()}
+                if stats_row
+                else {
+                    "total_turns": 0,
+                    "total_mistakes_logged": 0,
+                    "mistakes_resolved": 0,
+                    "tools_used_count": 0,
+                }
+            )
+            sessions = _list_sessions_conn(conn, backend, user_id, user.get("language_pref", "hinglish"), limit=10)
+            return {
+                "profile": user,
+                "unresolved_mistakes": unresolved,
+                "resolved_mistakes": resolved,
+                "stats": stats,
+                "recent_history": history,
+                "sessions": sessions,
+            }
+
+    return _run_with_pg_retry(_op)
 
 
 if __name__ == "__main__":

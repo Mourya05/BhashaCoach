@@ -9,8 +9,23 @@ from fastapi import HTTPException
 
 load_dotenv()
 
-_TOKEN_CACHE_TTL_SEC = 60.0
+_TOKEN_CACHE_TTL_SEC = 300.0
 _token_cache: dict[str, tuple[float, dict]] = {}
+_auth_http_client: httpx.AsyncClient | None = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _auth_http_client
+    if _auth_http_client is None or _auth_http_client.is_closed:
+        _auth_http_client = httpx.AsyncClient(timeout=15.0)
+    return _auth_http_client
+
+
+async def close_auth_client() -> None:
+    global _auth_http_client
+    if _auth_http_client is not None and not _auth_http_client.is_closed:
+        await _auth_http_client.aclose()
+    _auth_http_client = None
 
 
 def _get_supabase_config() -> tuple[str, str]:
@@ -75,8 +90,8 @@ async def supabase_signup(email: str, password: str, name: str, redirect_to: str
         "password": password,
         "data": {"full_name": (name or "").strip()},
     }
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(endpoint, headers=_base_headers(anon_key), json=payload)
+    http = _get_http_client()
+    resp = await http.post(endpoint, headers=_base_headers(anon_key), json=payload)
 
     if resp.status_code >= 400:
         _, msg = _extract_error(resp)
@@ -100,8 +115,8 @@ async def supabase_login(email: str, password: str) -> dict:
     url, anon_key = _get_supabase_config()
     endpoint = f"{url}/auth/v1/token?grant_type=password"
     payload = {"email": email.strip(), "password": password}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(endpoint, headers=_base_headers(anon_key), json=payload)
+    http = _get_http_client()
+    resp = await http.post(endpoint, headers=_base_headers(anon_key), json=payload)
 
     if resp.status_code >= 400:
         code, msg = _extract_error(resp)
@@ -128,8 +143,8 @@ async def supabase_resend_verification(email: str, redirect_to: str) -> dict:
     encoded_redirect = urllib.parse.quote(redirect_to, safe="")
     endpoint = f"{url}/auth/v1/resend?redirect_to={encoded_redirect}"
     payload = {"type": "signup", "email": email.strip()}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(endpoint, headers=_base_headers(anon_key), json=payload)
+    http = _get_http_client()
+    resp = await http.post(endpoint, headers=_base_headers(anon_key), json=payload)
 
     if resp.status_code >= 400:
         _, msg = _extract_error(resp)
@@ -142,8 +157,8 @@ async def supabase_refresh_token(refresh_token: str) -> dict:
     url, anon_key = _get_supabase_config()
     endpoint = f"{url}/auth/v1/token?grant_type=refresh_token"
     payload = {"refresh_token": refresh_token}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(endpoint, headers=_base_headers(anon_key), json=payload)
+    http = _get_http_client()
+    resp = await http.post(endpoint, headers=_base_headers(anon_key), json=payload)
 
     if resp.status_code >= 400:
         _, msg = _extract_error(resp)
@@ -169,8 +184,8 @@ async def verify_access_token(access_token: str) -> dict:
 
     url, anon_key = _get_supabase_config()
     endpoint = f"{url}/auth/v1/user"
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(endpoint, headers=_base_headers(anon_key, access_token))
+    http = _get_http_client()
+    resp = await http.get(endpoint, headers=_base_headers(anon_key, access_token))
 
     if resp.status_code >= 400:
         _token_cache.pop(cache_key, None)
@@ -189,7 +204,7 @@ async def supabase_logout(access_token: str) -> None:
     try:
         url, anon_key = _get_supabase_config()
         endpoint = f"{url}/auth/v1/logout"
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(endpoint, headers=_base_headers(anon_key, access_token))
+        http = _get_http_client()
+        await http.post(endpoint, headers=_base_headers(anon_key, access_token), timeout=10.0)
     except Exception:
         pass

@@ -5,6 +5,7 @@ import io
 import logging
 import os
 import re
+import threading
 import wave
 from collections import OrderedDict
 
@@ -93,6 +94,28 @@ _TTS_CACHE_MAX = 128
 _tts_cache: OrderedDict[tuple[str, str, str, str], tuple[bytes, str, str]] = OrderedDict()
 _cache_lock = asyncio.Lock()
 
+# 256-entry in-memory LRU cache for native-script normalization
+_NORM_CACHE_MAX = 256
+_norm_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+_norm_lock = threading.Lock()
+_NATIVE_SCRIPT_RE = re.compile(r"[\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F]")
+
+_sarvam_http_client: httpx.AsyncClient | None = None
+
+
+def _get_sarvam_client() -> httpx.AsyncClient:
+    global _sarvam_http_client
+    if _sarvam_http_client is None or _sarvam_http_client.is_closed:
+        _sarvam_http_client = httpx.AsyncClient(timeout=10.0)
+    return _sarvam_http_client
+
+
+async def close_tts_client() -> None:
+    global _sarvam_http_client
+    if _sarvam_http_client is not None and not _sarvam_http_client.is_closed:
+        await _sarvam_http_client.aclose()
+    _sarvam_http_client = None
+
 
 def _clean_text_for_speech(text: str) -> str:
     cleaned = _URL_RE.sub("", text or "")
@@ -122,6 +145,7 @@ def _normalize_with_gemini(cleaned_text: str, language_pref: str) -> str:
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
             temperature=0.0,
+            max_output_tokens=200,
             thinking_config={"thinking_level": "minimal"},
         ),
     )
@@ -139,12 +163,28 @@ def prepare_speech_text(text: str, language_pref: str) -> str:
     if lang == "english" or lang not in NATIVE_SCRIPT_TARGETS:
         return cleaned
 
+    if _NATIVE_SCRIPT_RE.search(cleaned):
+        return cleaned
+
+    cache_key = (cleaned, lang)
+    with _norm_lock:
+        if cache_key in _norm_cache:
+            _norm_cache.move_to_end(cache_key)
+            return _norm_cache[cache_key]
+
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(_normalize_with_gemini, cleaned, lang)
-            return future.result(timeout=5.0)
+            normalized = future.result(timeout=3.5)
     except Exception:
-        return cleaned
+        normalized = cleaned
+
+    with _norm_lock:
+        _norm_cache[cache_key] = normalized
+        _norm_cache.move_to_end(cache_key)
+        if len(_norm_cache) > _NORM_CACHE_MAX:
+            _norm_cache.popitem(last=False)
+    return normalized
 
 
 async def _sarvam_tts(spoken_text: str, lang: str, gender: str, speed: float) -> tuple[bytes, str]:
@@ -166,10 +206,10 @@ async def _sarvam_tts(spoken_text: str, lang: str, gender: str, speed: float) ->
         "api-subscription-key": sarvam_key,
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=10.0) as http:
-        resp = await http.post("https://api.sarvam.ai/text-to-speech", headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+    http = _get_sarvam_client()
+    resp = await http.post("https://api.sarvam.ai/text-to-speech", headers=headers, json=payload)
+    resp.raise_for_status()
+    data = resp.json()
 
     audios = data.get("audios") or []
     if not audios:

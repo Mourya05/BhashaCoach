@@ -124,9 +124,35 @@ const state = {
   activeTab: "home",
 };
 
-let activeAudio = null;
+const SILENT_WAV_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+const sharedAudio = new Audio();
+let audioUnlocked = false;
 let activeAudioUrl = null;
 let activeReplayBtn = null;
+let latestTtsRequestId = 0;
+let ttsAbortController = null;
+const ttsBlobCache = new Map();
+
+function unlockAudioPlayback() {
+  if (audioUnlocked) return;
+  try {
+    sharedAudio.src = SILENT_WAV_URI;
+    sharedAudio.muted = true;
+    const p = sharedAudio.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        sharedAudio.pause();
+        sharedAudio.currentTime = 0;
+        sharedAudio.muted = false;
+        audioUnlocked = true;
+      }).catch(() => {
+        sharedAudio.muted = false;
+      });
+    }
+  } catch (_) {
+    sharedAudio.muted = false;
+  }
+}
 
 let quickRecorder = null;
 let quickChunks = [];
@@ -738,6 +764,7 @@ async function deleteSessionById(sessionId) {
 }
 
 async function startTopic(topicId, mode) {
+  unlockAudioPlayback();
   await updatePref({ goal: topicId }, true);
   const lang = state.profile?.language_pref || "hinglish";
   const topic = TOPICS.find((t) => t.id === topicId) || TOPICS[0];
@@ -751,6 +778,7 @@ async function startTopic(topicId, mode) {
 }
 
 async function launchVoiceFromHome() {
+  unlockAudioPlayback();
   switchTab("coach");
   openVoiceMode();
 }
@@ -833,15 +861,19 @@ function appendChatBubble(role, text, meta = {}, scrollToBottom = true) {
   bubble.innerHTML = renderSafeMarkdown(text);
   row.appendChild(bubble);
 
+  let listenBtn = null;
   if (role !== "user") {
     const actions = document.createElement("div");
     actions.className = "msg-actions";
 
-    const listenBtn = document.createElement("button");
+    listenBtn = document.createElement("button");
     listenBtn.className = "replay-btn";
     listenBtn.type = "button";
     listenBtn.textContent = "🔊 Listen";
-    listenBtn.onclick = () => playNeuralTTS(text, listenBtn);
+    listenBtn.onclick = () => {
+      unlockAudioPlayback();
+      playNeuralTTS(text, listenBtn);
+    };
     actions.appendChild(listenBtn);
 
     if (state.telemetryOn && meta.latency_ms !== undefined && meta.latency_ms !== null) {
@@ -857,6 +889,7 @@ function appendChatBubble(role, text, meta = {}, scrollToBottom = true) {
 
   scroll.appendChild(row);
   if (scrollToBottom) scroll.scrollTop = scroll.scrollHeight;
+  return { row, listenBtn };
 }
 
 function appendTypingIndicator() {
@@ -875,12 +908,93 @@ function removeTypingIndicator() {
 }
 
 function sendQuickPrompt(text) {
+  unlockAudioPlayback();
   document.getElementById("msgInput").value = text;
   sendChatMessage();
 }
 
+function applyTurnStateUpdate(data, userText) {
+  const prevLevel = state.profile?.skill_level || 1;
+  const delta = data.profile_delta;
+  if (state.profile && delta) {
+    state.profile.xp = delta.xp ?? state.profile.xp;
+    state.profile.skill_level = delta.skill_level ?? state.profile.skill_level;
+    state.profile.streak_days = delta.streak_days ?? state.profile.streak_days;
+    state.profile.total_cost_paise = delta.total_cost_paise ?? state.profile.total_cost_paise;
+    const xp = Math.max(0, state.profile.xp || 0);
+    state.profile.level_progress = {
+      rank: Math.floor(xp / 100) + 1,
+      xp,
+      xp_in_level: xp % 100,
+      xp_for_level: 100,
+      xp_to_next: 100 - (xp % 100),
+      progress_pct: xp % 100,
+    };
+  }
+
+  state.stats.total_turns = (state.stats.total_turns || 0) + 1;
+
+  if (data.session_id) {
+    saveActiveSessionId(data.session_id);
+    const title = data.session_title || state.activeSession?.title || "New Chat";
+    const preview = (data.reply || userText || "").replace(/\n/g, " ").trim().slice(0, 70);
+    const existingIdx = state.sessions.findIndex((s) => s.id === data.session_id);
+    if (existingIdx >= 0) {
+      const updated = {
+        ...state.sessions[existingIdx],
+        title,
+        last_message_preview: preview,
+        message_count: (state.sessions[existingIdx].message_count || 0) + 2,
+      };
+      state.sessions.splice(existingIdx, 1);
+      state.sessions.unshift(updated);
+      state.activeSession = updated;
+    } else {
+      const created = {
+        id: data.session_id,
+        title,
+        topic: state.profile?.goal || "general",
+        language_pref: state.profile?.language_pref || "hinglish",
+        message_count: 2,
+        last_message_preview: preview,
+        updated_at: new Date().toISOString(),
+      };
+      state.sessions.unshift(created);
+      state.activeSession = created;
+    }
+  }
+
+  // Update header, hero, and recent chats without re-rendering chat history
+  if (state.profile) {
+    const p = state.profile;
+    const lp = p.level_progress || { rank: 1, xp: 0, xp_in_level: 0, progress_pct: 0 };
+    document.getElementById("topStreak").textContent = `🔥 ${p.streak_days}d`;
+    document.getElementById("homeLevelBadge").textContent = `Lvl ${lp.rank} • Skill ${p.skill_level}/5`;
+    document.getElementById("homeXpLabel").textContent = `${lp.xp_in_level} / 100 XP to Rank ${lp.rank + 1}`;
+    document.getElementById("homeXpTotal").textContent = `${lp.xp} XP`;
+    document.getElementById("homeXpFill").style.width = `${lp.progress_pct}%`;
+    document.getElementById("homeStatStreak").textContent = `🔥 ${p.streak_days}d`;
+    document.getElementById("homeStatTurns").textContent = state.stats.total_turns ?? 0;
+    const paise = p.total_cost_paise || 0;
+    document.getElementById("homeStatCost").textContent = paise >= 100 ? `₹${(paise / 100).toFixed(2)}` : `${paise.toFixed(2)}p`;
+    document.getElementById("coachSessionTitle").textContent = state.activeSession?.title || "New Chat";
+    renderHomeRecentChats();
+  }
+
+  if (data.mistake_logged) {
+    showToast("Saved to Mistake Notebook", "amber");
+    loadProfile(); // Fetch updated mistake IDs only when a mistake was actually logged
+  }
+  if (data.skill_level && data.skill_level > prevLevel) {
+    showToast(`Level Up! Skill Level ${data.skill_level}/5 (+${data.xp_earned} XP)`, "success");
+  } else if (data.xp_earned > 0) {
+    showToast(`+${data.xp_earned} XP`, "success");
+  }
+}
+
 async function sendChatMessage(overrideText = null) {
   if (state.isBusy || !state.accessToken) return;
+  unlockAudioPlayback();
   const input = document.getElementById("msgInput");
   const text = (overrideText !== null ? overrideText : input.value).trim();
   if (!text) return;
@@ -908,13 +1022,6 @@ async function sendChatMessage(overrideText = null) {
     removeTypingIndicator();
     if (!resp.ok) throw new Error(data.detail || "Chat error");
 
-    if (data.session_id) {
-      saveActiveSessionId(data.session_id);
-      if (state.activeSession && data.session_title) {
-        state.activeSession.title = data.session_title;
-      }
-    }
-
     state.history.push({
       role: "assistant",
       content: data.reply,
@@ -923,13 +1030,12 @@ async function sendChatMessage(overrideText = null) {
       tool_used: (data.tools_called || []).join(","),
     });
 
-    appendChatBubble("assistant", data.reply, data);
-    handleTurnFeedback(data);
+    const { listenBtn } = appendChatBubble("assistant", data.reply, data);
+    applyTurnStateUpdate(data, text);
 
     if (state.autoVoice && !state.voiceModeOpen) {
-      playNeuralTTS(data.reply);
+      playNeuralTTS(data.reply, listenBtn);
     }
-    await loadProfile();
   } catch (err) {
     removeTypingIndicator();
     appendChatBubble("assistant", "Network error. Please try again.");
@@ -940,104 +1046,140 @@ async function sendChatMessage(overrideText = null) {
   }
 }
 
-function handleTurnFeedback(data) {
-  const prevLevel = state.profile?.skill_level || 1;
-  if (data.mistake_logged) showToast("Saved to Mistake Notebook", "amber");
-  if (data.skill_level && data.skill_level > prevLevel) {
-    showToast(`Level Up! Skill Level ${data.skill_level}/5 (+${data.xp_earned} XP)`, "success");
-  } else if (data.xp_earned > 0) {
-    showToast(`+${data.xp_earned} XP`, "success");
-  }
-}
-
-// Neural Indian TTS Playback
+// Neural Indian TTS Playback (Single Shared Audio Element — Zero speechSynthesis)
 function stopSpeaking() {
-  if (activeAudio) {
-    activeAudio.pause();
-    activeAudio.src = "";
-    activeAudio = null;
+  latestTtsRequestId += 1;
+  if (ttsAbortController) {
+    ttsAbortController.abort();
+    ttsAbortController = null;
   }
-  if (activeAudioUrl) {
-    URL.revokeObjectURL(activeAudioUrl);
-    activeAudioUrl = null;
-  }
+  sharedAudio.pause();
+  sharedAudio.removeAttribute("src");
+  sharedAudio.load();
+  activeAudioUrl = null;
   if (activeReplayBtn) {
     activeReplayBtn.textContent = "🔊 Listen";
     activeReplayBtn.classList.remove("playing");
     activeReplayBtn = null;
-  }
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
   }
   if (state.voiceModeOpen && state.voiceState === "speaking") {
     setVoiceOverlayState("idle", "Tap mic to speak", "Stopped speaking");
   }
 }
 
+function _getTtsCacheKey(rawText) {
+  const lang = state.profile?.language_pref || "hinglish";
+  const gender = state.profile?.voice_gender || "female";
+  const rate = state.voiceRate || 1.0;
+  return `${lang}|${gender}|${rate}|${rawText}`;
+}
+
 async function playNeuralTTS(rawText, btnEl = null, callbacks = {}) {
   stopSpeaking();
+  const reqId = latestTtsRequestId;
+  const cacheKey = _getTtsCacheKey(rawText);
+
   if (btnEl) {
     activeReplayBtn = btnEl;
     btnEl.textContent = "⏳ Loading...";
     btnEl.classList.add("playing");
   }
-  if (callbacks.onLoading) callbacks.onLoading();
+
+  let blobUrl = ttsBlobCache.get(cacheKey) || null;
+  let ttsEngine = "cached";
+
+  if (!blobUrl) {
+    if (callbacks.onLoading) callbacks.onLoading();
+    ttsAbortController = new AbortController();
+    try {
+      const resp = await apiFetch("/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: ttsAbortController.signal,
+        body: JSON.stringify({
+          text: rawText,
+          language_pref: state.profile?.language_pref || "hinglish",
+          voice_gender: state.profile?.voice_gender || "female",
+          speed: state.voiceRate || 1.0,
+        }),
+      });
+      if (reqId !== latestTtsRequestId) return;
+      if (!resp.ok) throw new Error("TTS failed");
+      ttsEngine = resp.headers.get("X-TTS-Engine") || "unknown";
+      const blob = await resp.blob();
+      if (reqId !== latestTtsRequestId) return;
+
+      if (state.telemetryOn) {
+        console.info(`[BhashaCoach TTS] engine=${ttsEngine}, type=${blob.type}, size=${blob.size}B`);
+      }
+      blobUrl = URL.createObjectURL(blob);
+      ttsBlobCache.set(cacheKey, blobUrl);
+      if (ttsBlobCache.size > 32) {
+        const oldestKey = ttsBlobCache.keys().next().value;
+        const oldestUrl = ttsBlobCache.get(oldestKey);
+        ttsBlobCache.delete(oldestKey);
+        if (oldestUrl && oldestUrl !== blobUrl) URL.revokeObjectURL(oldestUrl);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || reqId !== latestTtsRequestId) return;
+      if (btnEl && activeReplayBtn === btnEl) {
+        btnEl.textContent = "🔊 Listen";
+        btnEl.classList.remove("playing");
+        activeReplayBtn = null;
+      }
+      if (callbacks.onEnd) callbacks.onEnd();
+      showToast("Voice unavailable right now", "error");
+      return;
+    }
+  }
+
+  if (reqId !== latestTtsRequestId) return;
+  activeAudioUrl = blobUrl;
+  sharedAudio.src = blobUrl;
+  sharedAudio.onplay = () => {
+    if (reqId !== latestTtsRequestId) return;
+    if (btnEl) btnEl.textContent = "🔊 Playing";
+    if (callbacks.onStart) callbacks.onStart(ttsEngine);
+  };
+  sharedAudio.onended = () => {
+    if (reqId !== latestTtsRequestId) return;
+    if (btnEl) {
+      btnEl.textContent = "🔊 Listen";
+      btnEl.classList.remove("playing");
+    }
+    if (activeReplayBtn === btnEl) activeReplayBtn = null;
+    if (callbacks.onEnd) callbacks.onEnd();
+  };
+  sharedAudio.onerror = () => {
+    if (reqId !== latestTtsRequestId) return;
+    if (btnEl) {
+      btnEl.textContent = "🔊 Listen";
+      btnEl.classList.remove("playing");
+    }
+    if (activeReplayBtn === btnEl) activeReplayBtn = null;
+    if (callbacks.onEnd) callbacks.onEnd();
+  };
 
   try {
-    const resp = await apiFetch("/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text: rawText,
-        language_pref: state.profile?.language_pref || "hinglish",
-        voice_gender: state.profile?.voice_gender || "female",
-        speed: state.voiceRate || 1.0,
-      }),
-    });
-    if (!resp.ok) throw new Error("TTS failed");
-    const ttsEngine = resp.headers.get("X-TTS-Engine") || "unknown";
-    const blob = await resp.blob();
-    if (state.telemetryOn) {
-      console.info(`[BhashaCoach TTS] engine=${ttsEngine}, type=${blob.type}, size=${blob.size}B`);
-    }
-    const url = URL.createObjectURL(blob);
-    activeAudioUrl = url;
-    const audio = new Audio(url);
-    activeAudio = audio;
-
-    audio.onplay = () => {
-      if (btnEl) btnEl.textContent = "🔊 Playing";
-      if (callbacks.onStart) callbacks.onStart(ttsEngine);
-    };
-    audio.onended = () => {
-      stopSpeaking();
-      if (callbacks.onEnd) callbacks.onEnd();
-    };
-    audio.onerror = () => {
-      stopSpeaking();
-      if (callbacks.onEnd) callbacks.onEnd();
-    };
-    await audio.play();
+    await sharedAudio.play();
   } catch (_) {
-    // Last-resort silent fallback to browser speechSynthesis only if /tts errors
-    if ("speechSynthesis" in window) {
-      const clean = String(rawText || "").replace(/[*_`#>~]/g, " ").trim();
-      const utter = new SpeechSynthesisUtterance(clean);
-      utter.lang = "en-IN";
-      utter.rate = state.voiceRate || 1.0;
-      utter.onstart = () => { if (callbacks.onStart) callbacks.onStart(); };
-      utter.onend = () => { stopSpeaking(); if (callbacks.onEnd) callbacks.onEnd(); };
-      utter.onerror = () => { stopSpeaking(); if (callbacks.onEnd) callbacks.onEnd(); };
-      window.speechSynthesis.speak(utter);
-    } else {
-      stopSpeaking();
-      if (callbacks.onEnd) callbacks.onEnd();
+    // Browser autoplay blocked: keep blobUrl cached so tapping Listen or the toast plays in 0ms
+    if (btnEl) {
+      btnEl.textContent = "🔊 Listen";
+      btnEl.classList.remove("playing");
     }
+    if (activeReplayBtn === btnEl) activeReplayBtn = null;
+    if (callbacks.onEnd) callbacks.onEnd();
+    showToast("Tap 🔊 to hear reply", "amber", () => {
+      unlockAudioPlayback();
+      playNeuralTTS(rawText, btnEl, callbacks);
+    });
   }
 }
 
 // Quick Mic & Voice Call Mode
 async function toggleQuickMic() {
+  unlockAudioPlayback();
   const micBtn = document.getElementById("micBtn");
   if (!quickRecording) {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -1103,8 +1245,11 @@ async function uploadVoiceBlob(blob, isCallMode) {
     const replyText = data.reply || "";
     if (!isCallMode) {
       const display = data.transcript ? `(Heard: "${data.transcript}")\n\n${replyText}` : replyText;
-      appendChatBubble("assistant", display, data);
-      if (state.autoVoice) playNeuralTTS(replyText);
+      const { listenBtn } = appendChatBubble("assistant", display, data);
+      applyTurnStateUpdate(data, data.transcript || "Voice note");
+      if (state.autoVoice && !state.voiceModeOpen) {
+        playNeuralTTS(replyText, listenBtn);
+      }
     } else {
       if (data.transcript) {
         document.getElementById("voiceTranscriptText").textContent = data.transcript;
@@ -1112,6 +1257,7 @@ async function uploadVoiceBlob(blob, isCallMode) {
       }
       document.getElementById("voiceReplyText").textContent = replyText.replace(/[*_`#>~]/g, "");
       document.getElementById("voiceReplyBox").classList.remove("hidden");
+      applyTurnStateUpdate(data, data.transcript || "Voice call");
 
       playNeuralTTS(replyText, null, {
         onLoading: () => setVoiceOverlayState("thinking", "Generating Voice...", "Synthesizing conversational Indian voice"),
@@ -1123,9 +1269,6 @@ async function uploadVoiceBlob(blob, isCallMode) {
         onEnd: () => setVoiceOverlayState("idle", "Tap mic to speak", "Your turn to reply"),
       });
     }
-
-    handleTurnFeedback(data);
-    await loadProfile();
   } catch (err) {
     if (!isCallMode) removeTypingIndicator();
     showToast(err.message, "error");
@@ -1134,6 +1277,7 @@ async function uploadVoiceBlob(blob, isCallMode) {
 }
 
 function openVoiceMode() {
+  unlockAudioPlayback();
   state.voiceModeOpen = true;
   stopSpeaking();
   document.getElementById("voiceOverlay").classList.remove("hidden");
@@ -1167,6 +1311,7 @@ function setVoiceOverlayState(newState, title, hint) {
 }
 
 async function toggleVoiceCapture() {
+  unlockAudioPlayback();
   if (state.voiceState === "speaking") stopSpeaking();
   if (state.voiceState !== "listening") {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -1300,6 +1445,7 @@ function syncSettingsControls() {
 
 function toggleAutoVoice(forcedVal = null) {
   state.autoVoice = forcedVal !== null ? Boolean(forcedVal) : !state.autoVoice;
+  if (state.autoVoice) unlockAudioPlayback();
   localStorage.setItem("bc_auto_voice", String(state.autoVoice));
   syncSettingsControls();
   if (!state.autoVoice) stopSpeaking();
@@ -1334,6 +1480,9 @@ function switchTab(tabName) {
   if (state.profile) {
     document.getElementById("topContextBadge").classList.toggle("hidden", tabName !== "coach");
   }
+  if (tabName === "mistakes" && state.accessToken) {
+    loadProfile();
+  }
 }
 
 // Utilities
@@ -1355,11 +1504,19 @@ function renderSafeMarkdown(rawText) {
   return safe;
 }
 
-function showToast(message, type = "success") {
+function showToast(message, type = "success", onClick = null) {
   const container = document.getElementById("toastContainer");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
   el.textContent = message;
+  if (typeof onClick === "function") {
+    el.style.pointerEvents = "auto";
+    el.style.cursor = "pointer";
+    el.onclick = () => {
+      el.remove();
+      onClick();
+    };
+  }
   container.appendChild(el);
-  setTimeout(() => el.remove(), 3000);
+  setTimeout(() => el.remove(), 3200);
 }

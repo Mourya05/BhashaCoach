@@ -5,13 +5,9 @@ from google import genai
 from google.genai import types
 from app.guardrails import check_input_guardrail, enforce_output_guardrail
 from app.db import (
-    add_xp,
-    get_memory_snapshot,
-    get_or_create_user,
-    get_session,
+    get_agent_context,
     init_db,
     record_chat_turn,
-    update_session_meta,
 )
 from app import tools as tool_impl
 
@@ -112,7 +108,10 @@ def run_turn(
     topic: str | None = None,
 ) -> dict:
     start = time.perf_counter()
-    user_profile = get_or_create_user(user_id)
+    db_t0 = time.perf_counter()
+    memory = get_agent_context(user_id, session_id=session_id, recent_turns=6)
+    db_ms = int((time.perf_counter() - db_t0) * 1000)
+    user_profile = memory["profile"]
     lang_pref = user_profile.get("language_pref", "hinglish")
 
     guard = check_input_guardrail(user_message, language_pref=lang_pref)
@@ -130,11 +129,19 @@ def run_turn(
             "language_pref": lang_pref,
             "mistake_logged": False,
             "session_id": session_id,
+            "session_title": memory.get("session_title"),
+            "profile_delta": {
+                "xp": user_profile.get("xp", 0),
+                "skill_level": user_profile.get("skill_level", 1),
+                "streak_days": user_profile.get("streak_days", 1),
+                "total_cost_paise": user_profile.get("total_cost_paise", 0.0),
+            },
+            "db_ms": db_ms,
+            "llm_ms": 0,
         }
 
-    memory = get_memory_snapshot(user_id, session_id=session_id)
     leveled_up = False
-    current_skill_level = memory["profile"]["skill_level"]
+    current_skill_level = user_profile["skill_level"]
 
     # Wrap tools that need user_id so the LLM doesn't have to guess user_id
     # IMPORTANT: Do not put default parameter values in these wrapped tool signatures.
@@ -177,11 +184,13 @@ def run_turn(
         thinking_config={"thinking_level": "minimal"},
     )
 
+    llm_t0 = time.perf_counter()
     response = client.models.generate_content(
         model=model_name,
         contents=contents,
         config=config,
     )
+    llm_ms = int((time.perf_counter() - llm_t0) * 1000)
 
     latency_ms = int((time.perf_counter() - start) * 1000)
     usage = response.usage_metadata
@@ -202,10 +211,15 @@ def run_turn(
 
     # Award +10 XP for completed turn, +15 bonus XP if leveled up
     xp_earned = 10 + (15 if leveled_up else 0)
-    xp_info = add_xp(user_id, xp_earned)
 
-    # Persist user + assistant messages and update total cost
-    record_chat_turn(
+    new_title = None
+    if session_id and len(memory["recent_history"]) == 0 and memory.get("session_title") == "New Chat":
+        cleaned_snippet = " ".join((user_message or "").strip().split())
+        if cleaned_snippet:
+            new_title = (cleaned_snippet[:33] + "...") if len(cleaned_snippet) > 36 else cleaned_snippet
+
+    db_t1 = time.perf_counter()
+    profile_delta = record_chat_turn(
         user_id=user_id,
         session_id=session_id,
         user_message=user_message,
@@ -213,31 +227,29 @@ def run_turn(
         tools_called=tools_called,
         latency_ms=latency_ms,
         cost_paise=cost_paise,
+        xp_earned=xp_earned,
+        new_session_title=new_title,
     )
-
-    if session_id:
-        new_title = None
-        if len(memory["recent_history"]) == 0:
-            sess = get_session(user_id, session_id)
-            if sess and sess.get("title") == "New Chat":
-                cleaned_snippet = " ".join((user_message or "").strip().split())
-                if cleaned_snippet:
-                    new_title = (cleaned_snippet[:33] + "...") if len(cleaned_snippet) > 36 else cleaned_snippet
-        update_session_meta(user_id, session_id, title=new_title, touch=True)
+    db_ms += int((time.perf_counter() - db_t1) * 1000)
+    total_ms = int((time.perf_counter() - start) * 1000)
 
     return {
         "reply": reply_text,
         "tools_called": tools_called,
-        "latency_ms": latency_ms,
+        "latency_ms": total_ms,
         "cost_paise": cost_paise,
         "word_count": len(reply_text.split()),
         "guardrail_triggered": "output_truncated" if was_truncated else None,
         "xp_earned": xp_earned,
-        "new_xp": xp_info["xp"],
+        "new_xp": profile_delta["xp"],
         "skill_level": current_skill_level,
         "language_pref": lang_pref,
         "mistake_logged": "log_user_mistake" in tools_called,
         "session_id": session_id,
+        "session_title": new_title or memory.get("session_title"),
+        "profile_delta": profile_delta,
+        "db_ms": db_ms,
+        "llm_ms": llm_ms,
     }
 
 
