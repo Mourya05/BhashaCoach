@@ -106,13 +106,14 @@ def run_turn(
     model_name: str = "gemini-3.5-flash-lite",
     session_id: str | None = None,
     topic: str | None = None,
+    language_pref: str | None = None,
 ) -> dict:
     start = time.perf_counter()
     db_t0 = time.perf_counter()
     memory = get_agent_context(user_id, session_id=session_id, recent_turns=6)
     db_ms = int((time.perf_counter() - db_t0) * 1000)
     user_profile = memory["profile"]
-    lang_pref = user_profile.get("language_pref", "hinglish")
+    lang_pref = (language_pref or user_profile.get("language_pref") or "hinglish").strip().lower()
 
     guard = check_input_guardrail(user_message, language_pref=lang_pref)
     if not guard["allowed"]:

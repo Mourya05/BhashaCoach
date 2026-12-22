@@ -38,7 +38,7 @@ from app.db import (
     update_session_meta,
 )
 from app.guardrails import check_input_guardrail
-from app.tts import close_tts_client, synthesize_speech_with_engine
+from app.tts import close_tts_client, synthesize_speech
 
 app = FastAPI(title="BhashaCoach API")
 
@@ -145,6 +145,7 @@ class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
     topic: Optional[str] = None
+    language_pref: Optional[str] = None
     prompt_version: str = "v3_optimized"
 
 
@@ -160,6 +161,7 @@ class UpdateSessionRequest(BaseModel):
 
 class TTSRequest(BaseModel):
     text: str
+    session_id: Optional[str] = None
     language_pref: Optional[str] = None
     voice_gender: Optional[str] = None
     speed: float = 1.0
@@ -344,6 +346,7 @@ async def chat_endpoint(
         prompt_version=req.prompt_version,
         session_id=sess["id"],
         topic=req.topic,
+        language_pref=req.language_pref or sess.get("language_pref"),
     )
     db_ms = sess_ms + int(result.get("db_ms", 0))
     llm_ms = int(result.get("llm_ms", 0))
@@ -371,7 +374,7 @@ async def voice_endpoint(
     if not audio_bytes or len(audio_bytes) < 100:
         raise HTTPException(status_code=400, detail="Audio recording was empty. Please speak clearly and try again.")
 
-    lang_key = (language_pref or "").strip().lower()
+    lang_key = (language_pref or sess.get("language_pref") or "").strip().lower()
     if not lang_key:
         lang_key = (get_or_create_user(current_user["id"]).get("language_pref") or "hinglish").strip().lower()
     mime_type = audio.content_type or "audio/webm"
@@ -414,6 +417,7 @@ async def voice_endpoint(
         user_message=transcript,
         session_id=sess["id"],
         topic=topic,
+        language_pref=lang_key,
     )
     db_ms = int(result.get("db_ms", 0))
     llm_ms = stt_ms + int(result.get("llm_ms", 0))
@@ -436,16 +440,24 @@ async def tts_endpoint(
     lang = req.language_pref
     gender = req.voice_gender
     db_ms = 0
+
+    if not lang and req.session_id:
+        db_t0 = time.perf_counter()
+        sess = get_session(current_user["id"], req.session_id)
+        db_ms += int((time.perf_counter() - db_t0) * 1000)
+        if sess:
+            lang = sess.get("language_pref")
+
     if not lang or not gender:
         db_t0 = time.perf_counter()
         profile = get_or_create_user(current_user["id"])
-        db_ms = int((time.perf_counter() - db_t0) * 1000)
+        db_ms += int((time.perf_counter() - db_t0) * 1000)
         lang = lang or profile.get("language_pref", "hinglish")
         gender = gender or profile.get("voice_gender", "female")
 
     try:
         tts_t0 = time.perf_counter()
-        audio_bytes, media_type, engine_name = await synthesize_speech_with_engine(
+        audio_bytes, media_type, engine_name, fallback_reason = await synthesize_speech(
             text=req.text,
             language_pref=lang,
             voice_gender=gender,
@@ -458,13 +470,17 @@ async def tts_endpoint(
         raise HTTPException(status_code=502, detail=f"Voice synthesis failed: {e}")
 
     total_ms = int((time.perf_counter() - t0) * 1000)
+    headers = {
+        "X-TTS-Engine": engine_name,
+        "Server-Timing": f"db;dur={db_ms}, tts;dur={tts_ms}, total;dur={total_ms}",
+    }
+    if fallback_reason:
+        headers["X-TTS-Fallback-Reason"] = fallback_reason
+
     return Response(
         content=audio_bytes,
         media_type=media_type,
-        headers={
-            "X-TTS-Engine": engine_name,
-            "Server-Timing": f"db;dur={db_ms}, tts;dur={tts_ms}, total;dur={total_ms}",
-        },
+        headers=headers,
     )
 
 

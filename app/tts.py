@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+import time
 import wave
 from collections import OrderedDict
 
@@ -18,10 +19,10 @@ from app.agent import client
 
 logger = logging.getLogger(__name__)
 
-# Dedicated v1beta client required for Gemini TTS
+# Dedicated v1beta client required for Gemini TTS (18s timeout in ms)
 tts_client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY"),
-    http_options={"api_version": "v1beta"},
+    http_options={"api_version": "v1beta", "timeout": 18000},
 )
 
 SARVAM_LANG_MAP = {
@@ -73,10 +74,10 @@ VOICE_MAP = {
 }
 
 NATIVE_SCRIPT_TARGETS = {
-    "hinglish": ("Hindi", "Devanagari script"),
-    "tenglish": ("Telugu", "Telugu script"),
-    "tanglish": ("Tamil", "Tamil script"),
-    "marathi": ("Marathi", "Devanagari script"),
+    "hinglish": ("Hindi", "Devanagari script", "'Dekho, simple rule hai' -> 'देखो, simple rule है'"),
+    "tenglish": ("Telugu", "Telugu script", "'Choodu, simple rule enti ante' -> 'చూడు, simple rule ఏంటి అంటే'"),
+    "tanglish": ("Tamil", "Tamil script", "'Rule namma padikkalam: Daily panra habits-ku' -> 'Rule நம்ம படிக்கலாம்: Daily பண்ற habits-கு'"),
+    "marathi": ("Marathi", "Devanagari script", "'Bagh, simple rule ahe' -> 'बघ, simple rule आहे'"),
 }
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+")
@@ -89,9 +90,9 @@ _EMOJI_RE = re.compile(
     flags=re.UNICODE,
 )
 
-# 128-entry in-memory LRU cache: key -> (audio_bytes, media_type, engine_name)
+# 128-entry in-memory LRU cache: key -> (audio_bytes, media_type, engine_name, fallback_reason)
 _TTS_CACHE_MAX = 128
-_tts_cache: OrderedDict[tuple[str, str, str, str], tuple[bytes, str, str]] = OrderedDict()
+_tts_cache: OrderedDict[tuple[str, str, str, str], tuple[bytes, str, str, str | None]] = OrderedDict()
 _cache_lock = asyncio.Lock()
 
 # 256-entry in-memory LRU cache for native-script normalization
@@ -132,11 +133,12 @@ def _format_rate(speed: float) -> str:
 
 
 def _normalize_with_gemini(cleaned_text: str, language_pref: str) -> str:
-    lang_name, script_name = NATIVE_SCRIPT_TARGETS[language_pref]
+    lang_name, script_name, example = NATIVE_SCRIPT_TARGETS[language_pref]
     system_instruction = (
         f"You are a phonetic script normalizer for Indian Text-to-Speech.\n"
-        f"Convert ONLY the {lang_name} words in the input into {script_name}.\n"
+        f"Convert ONLY the {lang_name} words (written in Roman/Latin letters) into {script_name}.\n"
         f"Keep ALL English words, English example sentences, technical terms, and Excel formulas (like SUM, VLOOKUP) in English Latin script.\n"
+        f"Example: {example}\n"
         f"Return ONLY the normalized spoken string with no quotes and no explanation."
     )
     resp = client.models.generate_content(
@@ -175,8 +177,9 @@ def prepare_speech_text(text: str, language_pref: str) -> str:
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(_normalize_with_gemini, cleaned, lang)
-            normalized = future.result(timeout=3.5)
-    except Exception:
+            normalized = future.result(timeout=10.0)
+    except Exception as exc:
+        logger.warning("prepare_speech_text fallback for %s (%s): %s", lang, type(exc).__name__, exc)
         normalized = cleaned
 
     with _norm_lock:
@@ -200,7 +203,6 @@ async def _sarvam_tts(spoken_text: str, lang: str, gender: str, speed: float) ->
         "speaker": "priya" if gender == "female" else "shubh",
         "pace": pace,
         "output_audio_codec": "mp3",
-        "enable_preprocessing": True,
     }
     headers = {
         "api-subscription-key": sarvam_key,
@@ -230,6 +232,29 @@ def _wrap_pcm_as_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
+def _format_fallback_reason(tier: str, exc: Exception) -> str:
+    status = getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    prefix = f"{tier}({status})" if status else f"{tier}({type(exc).__name__})"
+    raw_msg = " ".join(str(exc or "").split())
+    ascii_msg = raw_msg.encode("ascii", errors="ignore").decode("ascii")
+    combined = f"{prefix}: {ascii_msg}" if ascii_msg else prefix
+    return combined[:120]
+
+
+def _is_transient_tts_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    if "perday" in msg or "freetier" in msg:
+        return False
+    code = getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if code in (429, 503, 504):
+        return True
+    if code == 400:
+        return False
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return True
+    return any(tok in msg for tok in ("timeout", "timed out", "503", "429", "unavailable"))
+
+
 def _gemini_tts_sync(spoken_text: str, lang: str, gender: str, speed: float) -> tuple[bytes, str]:
     style = GEMINI_STYLES.get(lang, GEMINI_STYLES["hinglish"])
     if speed <= 0.9:
@@ -250,11 +275,22 @@ def _gemini_tts_sync(spoken_text: str, lang: str, gender: str, speed: float) -> 
             )
         ),
     )
-    resp = tts_client.models.generate_content(
-        model="gemini-3.8-flash-lite-tts",
-        contents=[part],
-        config=config,
-    )
+
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = tts_client.models.generate_content(
+                model="gemini-3.8-flash-lite-tts",
+                contents=[part],
+                config=config,
+            )
+            break
+        except Exception as exc:
+            if attempt == 0 and _is_transient_tts_error(exc):
+                logger.warning("Gemini TTS transient error (%s), retrying in 1.0s: %s", type(exc).__name__, exc)
+                time.sleep(1.0)
+                continue
+            raise
 
     candidates = getattr(resp, "candidates", None) or []
     if not candidates or not candidates[0].content or not candidates[0].content.parts:
@@ -299,13 +335,13 @@ async def _edge_tts_fallback(spoken_text: str, lang: str, gender: str, rate_str:
     return mp3_bytes, "audio/mpeg"
 
 
-async def synthesize_speech_with_engine(
+async def synthesize_speech(
     text: str,
     language_pref: str = "hinglish",
     voice_gender: str = "female",
     speed: float = 1.0,
-) -> tuple[bytes, str, str]:
-    """Generates audio via 3-tier engine (Sarvam -> Gemini TTS -> Edge-TTS) with LRU caching."""
+) -> tuple[bytes, str, str, str | None]:
+    """Generates audio via 3-tier engine (Sarvam -> Gemini -> Edge) returning (bytes, media_type, engine, fallback_reason)."""
     lang = (language_pref or "hinglish").strip().lower()
     if lang not in VOICE_MAP:
         lang = "hinglish"
@@ -327,6 +363,7 @@ async def synthesize_speech_with_engine(
     audio_bytes: bytes | None = None
     media_type: str = "audio/wav"
     engine_name: str = "edge"
+    fallback_reasons: list[str] = []
 
     # Tier 1: Sarvam AI bulbul:v3 (when SARVAM_API_KEY is set)
     if (os.getenv("SARVAM_API_KEY") or "").strip():
@@ -334,7 +371,9 @@ async def synthesize_speech_with_engine(
             audio_bytes, media_type = await _sarvam_tts(spoken_text, lang, gender, speed)
             engine_name = "sarvam"
         except Exception as exc:
-            logger.warning("Sarvam TTS failed, falling through to Gemini TTS: %s", exc)
+            reason = _format_fallback_reason("sarvam", exc)
+            fallback_reasons.append(reason)
+            logger.warning("Sarvam TTS failed, falling through to Gemini TTS: %s", reason)
 
     # Tier 2: Gemini 3.8 Flash-Lite TTS (default out-of-the-box)
     if audio_bytes is None:
@@ -344,14 +383,17 @@ async def synthesize_speech_with_engine(
             )
             engine_name = "gemini"
         except Exception as exc:
-            logger.warning("Gemini TTS failed (%s), falling through to edge-tts: %s", type(exc).__name__, exc)
+            reason = _format_fallback_reason("gemini", exc)
+            fallback_reasons.append(reason)
+            logger.warning("Gemini TTS failed, falling through to edge-tts: %s", reason)
 
     # Tier 3: Edge-TTS silent fallback
     if audio_bytes is None:
         audio_bytes, media_type = await _edge_tts_fallback(spoken_text, lang, gender, rate_str)
         engine_name = "edge"
 
-    result = (audio_bytes, media_type, engine_name)
+    fallback_reason = "; ".join(fallback_reasons)[:120] if fallback_reasons else None
+    result = (audio_bytes, media_type, engine_name, fallback_reason)
     async with _cache_lock:
         _tts_cache[cache_key] = result
         _tts_cache.move_to_end(cache_key)
@@ -361,17 +403,15 @@ async def synthesize_speech_with_engine(
     return result
 
 
-async def synthesize_speech(
+async def synthesize_speech_with_engine(
     text: str,
     language_pref: str = "hinglish",
     voice_gender: str = "female",
     speed: float = 1.0,
-) -> tuple[bytes, str]:
-    """Returns (audio_bytes, media_type) using the 3-tier conversational voice engine."""
-    audio_bytes, media_type, _ = await synthesize_speech_with_engine(
+) -> tuple[bytes, str, str, str | None]:
+    return await synthesize_speech(
         text=text,
         language_pref=language_pref,
         voice_gender=voice_gender,
         speed=speed,
     )
-    return audio_bytes, media_type

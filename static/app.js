@@ -111,6 +111,7 @@ const state = {
   sessions: [],
   activeSessionId: null,
   activeSession: null,
+  activeSessionLanguage: null,
   authMode: "signin",
   pendingEmail: "",
   resendCooldown: 0,
@@ -294,6 +295,7 @@ async function applySnapshot(snapshot) {
   if (savedId && state.sessions.some((s) => s.id === savedId)) {
     state.activeSessionId = savedId;
     state.activeSession = state.sessions.find((s) => s.id === savedId) || null;
+    state.activeSessionLanguage = state.activeSession?.language_pref || state.profile?.language_pref || "hinglish";
     if (!state.history.length) {
       await loadSessionMessages(savedId, false);
     }
@@ -301,10 +303,12 @@ async function applySnapshot(snapshot) {
     const first = state.sessions[0];
     saveActiveSessionId(first.id);
     state.activeSession = first;
+    state.activeSessionLanguage = first.language_pref || state.profile?.language_pref || "hinglish";
     await loadSessionMessages(first.id, false);
   } else if (!state.sessions.length) {
     saveActiveSessionId(null);
     state.activeSession = null;
+    state.activeSessionLanguage = null;
     state.history = [];
   }
   renderAll();
@@ -505,6 +509,7 @@ function forceLogout() {
   state.sessions = [];
   state.activeSessionId = null;
   state.activeSession = null;
+  state.activeSessionLanguage = null;
   backToSignIn();
   showAuthOverlay();
 }
@@ -519,8 +524,14 @@ function renderAll() {
   const voiceName = p.voice_gender === "male" ? langObj.maleVoice : langObj.femaleVoice;
 
   // Top bar
+  const activeLangId = (state.activeTab === "coach" && state.activeSessionLanguage)
+    ? state.activeSessionLanguage
+    : p.language_pref;
+  const activeLangObj = LANGUAGES.find((l) => l.id === activeLangId) || langObj;
+  const activeVoiceName = p.voice_gender === "male" ? activeLangObj.maleVoice : activeLangObj.femaleVoice;
+
   document.getElementById("topStreak").textContent = `🔥 ${p.streak_days}d`;
-  document.getElementById("topContextBadge").textContent = `${langObj.name} • ${voiceName}`;
+  document.getElementById("topContextBadge").textContent = `${activeLangObj.name} • ${activeVoiceName}`;
   document.getElementById("topContextBadge").classList.toggle("hidden", state.activeTab !== "coach");
   document.getElementById("settingsAvatarBtn").textContent = (p.name || "L").charAt(0).toUpperCase();
 
@@ -560,7 +571,7 @@ function renderAll() {
   // Coach tab
   const sessionTitle = state.activeSession?.title || "New Chat";
   document.getElementById("coachSessionTitle").textContent = sessionTitle;
-  document.getElementById("voiceLangLabel").textContent = `${langObj.name} • ${voiceName}`;
+  document.getElementById("voiceLangLabel").textContent = `${activeLangObj.name} • ${activeVoiceName}`;
   renderQuickChips();
   renderChatHistory();
 
@@ -654,6 +665,7 @@ async function createSession(topic = "general", title = null) {
   const sess = data.session;
   saveActiveSessionId(sess.id);
   state.activeSession = sess;
+  state.activeSessionLanguage = sess.language_pref || state.profile?.language_pref || "hinglish";
   state.history = [];
   state.sessions = [sess, ...state.sessions.filter((s) => s.id !== sess.id)];
   renderAll();
@@ -665,6 +677,7 @@ async function loadSessionMessages(sessionId, shouldRender = true) {
   if (!resp.ok) return false;
   const data = await resp.json();
   state.activeSession = data.session;
+  state.activeSessionLanguage = data.session.language_pref || state.profile?.language_pref || "hinglish";
   saveActiveSessionId(data.session.id);
   state.history = data.messages || [];
   if (shouldRender) renderAll();
@@ -752,6 +765,7 @@ async function deleteSessionById(sessionId) {
       } else {
         saveActiveSessionId(null);
         state.activeSession = null;
+        state.activeSessionLanguage = null;
         state.history = [];
       }
     }
@@ -800,10 +814,16 @@ async function updatePref(payload, silent = false) {
   }
 }
 
+function getActiveCoachLanguage() {
+  return state.activeSessionLanguage || state.profile?.language_pref || "hinglish";
+}
+
 // Coach Chat
 function renderQuickChips() {
-  const lang = state.profile?.language_pref || "hinglish";
-  const goal = state.profile?.goal || "interview_intro";
+  const lang = getActiveCoachLanguage();
+  const goal = state.activeSession?.topic && state.activeSession.topic !== "general"
+    ? state.activeSession.topic
+    : (state.profile?.goal || "interview_intro");
   const loc = LOCALIZED_UI[lang] || LOCALIZED_UI.hinglish;
   document.getElementById("msgInput").placeholder = loc.placeholder;
 
@@ -1015,6 +1035,7 @@ async function sendChatMessage(overrideText = null) {
         message: text,
         session_id: state.activeSessionId,
         topic: state.activeSession?.topic || state.profile?.goal || "interview_intro",
+        language_pref: getActiveCoachLanguage(),
         prompt_version: "v3_optimized",
       }),
     });
@@ -1068,7 +1089,7 @@ function stopSpeaking() {
 }
 
 function _getTtsCacheKey(rawText) {
-  const lang = state.profile?.language_pref || "hinglish";
+  const lang = getActiveCoachLanguage();
   const gender = state.profile?.voice_gender || "female";
   const rate = state.voiceRate || 1.0;
   return `${lang}|${gender}|${rate}|${rawText}`;
@@ -1098,7 +1119,8 @@ async function playNeuralTTS(rawText, btnEl = null, callbacks = {}) {
         signal: ttsAbortController.signal,
         body: JSON.stringify({
           text: rawText,
-          language_pref: state.profile?.language_pref || "hinglish",
+          session_id: state.activeSessionId,
+          language_pref: getActiveCoachLanguage(),
           voice_gender: state.profile?.voice_gender || "female",
           speed: state.voiceRate || 1.0,
         }),
@@ -1106,11 +1128,12 @@ async function playNeuralTTS(rawText, btnEl = null, callbacks = {}) {
       if (reqId !== latestTtsRequestId) return;
       if (!resp.ok) throw new Error("TTS failed");
       ttsEngine = resp.headers.get("X-TTS-Engine") || "unknown";
+      const fallbackReason = resp.headers.get("X-TTS-Fallback-Reason") || "";
       const blob = await resp.blob();
       if (reqId !== latestTtsRequestId) return;
 
       if (state.telemetryOn) {
-        console.info(`[BhashaCoach TTS] engine=${ttsEngine}, type=${blob.type}, size=${blob.size}B`);
+        console.info(`[BhashaCoach TTS] engine=${ttsEngine}, lang=${getActiveCoachLanguage()}, type=${blob.type}, size=${blob.size}B${fallbackReason ? `, fallback=${fallbackReason}` : ""}`);
       }
       blobUrl = URL.createObjectURL(blob);
       ttsBlobCache.set(cacheKey, blobUrl);
@@ -1217,7 +1240,7 @@ async function uploadVoiceBlob(blob, isCallMode) {
   }
 
   const fd = new FormData();
-  fd.append("language_pref", state.profile?.language_pref || "hinglish");
+  fd.append("language_pref", getActiveCoachLanguage());
   if (state.activeSessionId) fd.append("session_id", state.activeSessionId);
   fd.append("topic", state.activeSession?.topic || state.profile?.goal || "general");
   fd.append("audio", blob, "voice.webm");
@@ -1478,7 +1501,7 @@ function switchTab(tabName) {
     document.getElementById(navId).classList.toggle("active", active);
   });
   if (state.profile) {
-    document.getElementById("topContextBadge").classList.toggle("hidden", tabName !== "coach");
+    renderAll();
   }
   if (tabName === "mistakes" && state.accessToken) {
     loadProfile();
