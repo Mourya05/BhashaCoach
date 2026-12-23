@@ -13,6 +13,7 @@ load_dotenv()
 
 DB_PATH = Path("bhashacoach.db")
 
+MAX_SKILL_LEVEL = 3
 VALID_LANGUAGES = {"hinglish", "tenglish", "tanglish", "marathi", "english"}
 VALID_GOALS = {"tenses", "interview_intro", "excel_basics"}
 VALID_VOICE_GENDERS = {"female", "male"}
@@ -115,7 +116,7 @@ def _tx():
             with conn.transaction():
                 yield conn, backend
     else:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
@@ -177,7 +178,7 @@ def _sanitize_user(row: dict) -> dict:
     d = dict(row)
     d.pop("pin_hash", None)
     d["xp"] = int(d.get("xp") or 0)
-    d["skill_level"] = int(d.get("skill_level") or 1)
+    d["skill_level"] = max(1, min(MAX_SKILL_LEVEL, int(d.get("skill_level") or 1)))
     d["streak_days"] = int(d.get("streak_days") or 1)
     d["total_cost_paise"] = float(d.get("total_cost_paise") or 0.0)
     d["language_pref"] = d.get("language_pref") or "hinglish"
@@ -255,6 +256,24 @@ def init_db() -> None:
                     created_at TIMESTAMPTZ DEFAULT NOW()
                 );
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS quiz_attempts (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                    session_id TEXT,
+                    topic TEXT NOT NULL,
+                    level INTEGER NOT NULL,
+                    questions_json TEXT NOT NULL,
+                    user_answers_json TEXT,
+                    score INTEGER,
+                    total_questions INTEGER NOT NULL DEFAULT 3,
+                    passed INTEGER DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    promotion_consumed INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    graded_at TIMESTAMPTZ
+                );
+            """)
 
             pg_migrations = [
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT DEFAULT ''",
@@ -274,9 +293,10 @@ def init_db() -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_session ON messages(user_id, session_id, id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_updated ON chat_sessions(user_id, updated_at DESC);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_mistakes_user_resolved ON mistakes(user_id, resolved, id DESC);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_quiz_attempts_user_status ON quiz_attempts(user_id, status, created_at DESC);")
 
             # Lock down PostgREST access via RLS (backend connects as Postgres role)
-            for tbl in ("users", "chat_sessions", "mistakes", "messages"):
+            for tbl in ("users", "chat_sessions", "mistakes", "messages", "quiz_attempts"):
                 try:
                     conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY;")
                 except Exception:
@@ -332,6 +352,24 @@ def init_db() -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS quiz_attempts (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                session_id TEXT,
+                topic TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                questions_json TEXT NOT NULL,
+                user_answers_json TEXT,
+                score INTEGER,
+                total_questions INTEGER NOT NULL DEFAULT 3,
+                passed INTEGER DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                promotion_consumed INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                graded_at TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+            );
         """)
 
         existing_cols = {
@@ -361,16 +399,23 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_session ON messages(user_id, session_id, id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_updated ON chat_sessions(user_id, updated_at DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mistakes_user_resolved ON mistakes(user_id, resolved, id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_quiz_attempts_user_status ON quiz_attempts(user_id, status, created_at DESC)")
 
 
 def _get_or_create_user_conn(conn: Any, backend: str, user_id: str) -> dict:
     today = date.today().isoformat()
     row = conn.execute(_adapt_sql("SELECT * FROM users WHERE user_id = ?", backend), (user_id,)).fetchone()
     if not row:
-        conn.execute(
-            _adapt_sql("INSERT INTO users (user_id, name, last_active) VALUES (?, ?, ?)", backend),
-            (user_id, user_id, today),
-        )
+        if backend == "postgres":
+            conn.execute(
+                "INSERT INTO users (user_id, name, last_active) VALUES (%s, %s, %s) ON CONFLICT (user_id) DO NOTHING",
+                (user_id, user_id, today),
+            )
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, name, last_active) VALUES (?, ?, ?)",
+                (user_id, user_id, today),
+            )
         row = conn.execute(_adapt_sql("SELECT * FROM users WHERE user_id = ?", backend), (user_id,)).fetchone()
     return _sanitize_user(_normalize_row(row))
 
@@ -533,10 +578,178 @@ def insert_mistake(user_id: str, concept: str, example_error: str) -> dict:
 
 
 def set_user_skill_level(user_id: str, new_level: int) -> None:
+    clamped = max(1, min(MAX_SKILL_LEVEL, int(new_level)))
     _execute(
         "UPDATE users SET skill_level = ? WHERE user_id = ?",
-        (int(new_level), user_id),
+        (clamped, user_id),
     )
+
+
+def add_user_cost_paise(user_id: str, cost_paise: float) -> None:
+    if not cost_paise or cost_paise <= 0:
+        return
+    _execute(
+        "UPDATE users SET total_cost_paise = COALESCE(total_cost_paise, 0.0) + ? WHERE user_id = ?",
+        (float(cost_paise), user_id),
+    )
+
+
+def create_quiz_attempt(
+    user_id: str,
+    topic: str,
+    level: int,
+    questions_json: str,
+    session_id: str | None = None,
+) -> dict:
+    quiz_id = uuid.uuid4().hex
+
+    def _op():
+        with _tx() as (conn, backend):
+            _get_or_create_user_conn(conn, backend, user_id)
+            if session_id:
+                conn.execute(
+                    _adapt_sql(
+                        "UPDATE quiz_attempts SET status = 'superseded' "
+                        "WHERE user_id = ? AND session_id = ? AND status = 'active'",
+                        backend,
+                    ),
+                    (user_id, session_id),
+                )
+            else:
+                conn.execute(
+                    _adapt_sql(
+                        "UPDATE quiz_attempts SET status = 'superseded' "
+                        "WHERE user_id = ? AND status = 'active'",
+                        backend,
+                    ),
+                    (user_id,),
+                )
+            conn.execute(
+                _adapt_sql(
+                    """
+                    INSERT INTO quiz_attempts (id, user_id, session_id, topic, level, questions_json, total_questions, status)
+                    VALUES (?, ?, ?, ?, ?, ?, 3, 'active')
+                    """,
+                    backend,
+                ),
+                (quiz_id, user_id, session_id, topic, int(level), questions_json),
+            )
+            row = conn.execute(
+                _adapt_sql("SELECT * FROM quiz_attempts WHERE id = ?", backend),
+                (quiz_id,),
+            ).fetchone()
+            return _normalize_row(row)
+
+    return _run_with_pg_retry(_op)
+
+
+def get_active_quiz_attempt(user_id: str, session_id: str | None = None) -> dict | None:
+    if session_id:
+        row = _fetchone(
+            "SELECT * FROM quiz_attempts WHERE user_id = ? AND session_id = ? AND status = 'active' "
+            "ORDER BY created_at DESC LIMIT 1",
+            (user_id, session_id),
+        )
+        if row:
+            return row
+    return _fetchone(
+        "SELECT * FROM quiz_attempts WHERE user_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+        (user_id,),
+    )
+
+
+def grade_quiz_attempt(
+    quiz_id: str,
+    user_id: str,
+    user_answers_json: str,
+    score: int,
+    passed: bool,
+    xp_awarded: int,
+    should_promote: bool,
+) -> dict:
+    def _op():
+        with _tx() as (conn, backend):
+            conn.execute(
+                _adapt_sql(
+                    """
+                    UPDATE quiz_attempts
+                    SET user_answers_json = ?,
+                        score = ?,
+                        passed = ?,
+                        status = 'graded',
+                        promotion_consumed = ?,
+                        graded_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    backend,
+                ),
+                (user_answers_json, int(score), 1 if passed else 0, 1 if should_promote else 0, quiz_id, user_id),
+            )
+            if should_promote:
+                if backend == "postgres":
+                    conn.execute(
+                        "UPDATE users SET xp = GREATEST(0, COALESCE(xp, 0) + %s), "
+                        "skill_level = LEAST(%s, COALESCE(skill_level, 1) + 1) WHERE user_id = %s",
+                        (int(xp_awarded), MAX_SKILL_LEVEL, user_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE users SET xp = MAX(0, COALESCE(xp, 0) + ?), "
+                        "skill_level = MIN(?, COALESCE(skill_level, 1) + 1) WHERE user_id = ?",
+                        (int(xp_awarded), MAX_SKILL_LEVEL, user_id),
+                    )
+            else:
+                if backend == "postgres":
+                    conn.execute(
+                        "UPDATE users SET xp = GREATEST(0, COALESCE(xp, 0) + %s) WHERE user_id = %s",
+                        (int(xp_awarded), user_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE users SET xp = MAX(0, COALESCE(xp, 0) + ?) WHERE user_id = ?",
+                        (int(xp_awarded), user_id),
+                    )
+
+            row = _normalize_row(
+                conn.execute(
+                    _adapt_sql("SELECT xp, skill_level FROM users WHERE user_id = ?", backend),
+                    (user_id,),
+                ).fetchone()
+            )
+            return {
+                "new_xp": int((row or {}).get("xp") or 0),
+                "new_level": max(1, min(MAX_SKILL_LEVEL, int((row or {}).get("skill_level") or 1))),
+                "leveled_up": should_promote,
+            }
+
+    return _run_with_pg_retry(_op)
+
+
+def get_unconsumed_passed_quiz(user_id: str, min_level: int) -> dict | None:
+    return _fetchone(
+        "SELECT * FROM quiz_attempts "
+        "WHERE user_id = ? AND status = 'graded' AND passed = 1 AND promotion_consumed = 0 AND level >= ? "
+        "ORDER BY graded_at DESC, created_at DESC LIMIT 1",
+        (user_id, int(min_level)),
+    )
+
+
+def consume_quiz_promotion(quiz_id: str, user_id: str, new_level: int) -> int:
+    clamped = max(1, min(MAX_SKILL_LEVEL, int(new_level)))
+
+    def _op():
+        with _tx() as (conn, backend):
+            conn.execute(
+                _adapt_sql("UPDATE quiz_attempts SET promotion_consumed = 1 WHERE id = ? AND user_id = ?", backend),
+                (quiz_id, user_id),
+            )
+            conn.execute(
+                _adapt_sql("UPDATE users SET skill_level = ? WHERE user_id = ?", backend),
+                (clamped, user_id),
+            )
+            return clamped
+
+    return _run_with_pg_retry(_op)
 
 
 def record_chat_turn(
@@ -828,6 +1041,7 @@ def delete_session(user_id: str, session_id: str) -> bool:
 
 def delete_user(user_id: str) -> None:
     """Deletes a user and all cascaded rows (useful for test cleanup)."""
+    _execute("DELETE FROM quiz_attempts WHERE user_id = ?", (user_id,))
     _execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
     _execute("DELETE FROM mistakes WHERE user_id = ?", (user_id,))
     _execute("DELETE FROM chat_sessions WHERE user_id = ?", (user_id,))

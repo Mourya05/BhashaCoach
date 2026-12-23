@@ -16,6 +16,11 @@ from google import genai
 from google.genai import types
 
 from app.agent import client
+from app.pricing import (
+    compute_edge_tts_cost_paise,
+    compute_gemini_tts_cost_paise,
+    compute_sarvam_tts_cost_paise,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -310,7 +315,7 @@ def _format_fallback_reason(tier: str, exc: Exception) -> str:
     return combined[:120]
 
 
-def _gemini_tts_sync(spoken_text: str, lang: str, gender: str, speed: float) -> tuple[bytes, str]:
+def _gemini_tts_sync(spoken_text: str, lang: str, gender: str, speed: float) -> tuple[bytes, str, float]:
     global _gemini_tts_blocked_until
     if time.monotonic() < _gemini_tts_blocked_until:
         raise RuntimeError("Gemini TTS circuit breaker active (429 cooldown)")
@@ -371,8 +376,20 @@ def _gemini_tts_sync(spoken_text: str, lang: str, gender: str, speed: float) -> 
         raw_bytes = base64.b64decode(raw_bytes)
 
     if raw_bytes[:4] == b"RIFF":
-        return raw_bytes, "audio/wav"
-    return _wrap_pcm_as_wav(raw_bytes), "audio/wav"
+        wav_bytes = raw_bytes
+    else:
+        wav_bytes = _wrap_pcm_as_wav(raw_bytes)
+
+    usage = getattr(resp, "usage_metadata", None)
+    in_tok = getattr(usage, "prompt_token_count", 0) or 0
+    out_tok = getattr(usage, "candidates_token_count", 0) or 0
+    cost_paise = compute_gemini_tts_cost_paise(
+        text_input_tokens=in_tok,
+        audio_output_tokens=out_tok,
+        audio_bytes=len(wav_bytes),
+        text_chars=len(spoken_text),
+    )
+    return wav_bytes, "audio/wav", cost_paise
 
 
 async def _edge_synthesize(spoken_text: str, voice_id: str, rate_str: str) -> bytes:
@@ -430,6 +447,8 @@ async def synthesize_speech_detailed(
                 "fallback_reason": cached_fb,
                 "norm_ms": 0,
                 "synth_ms": 0,
+                "tts_cost_paise": 0.0,
+                "cached": True,
                 "spoken_text": cleaned,
                 "model": "cache",
                 "speaker": "cache",
@@ -445,6 +464,7 @@ async def synthesize_speech_detailed(
     engine_name: str = "edge"
     model_used: str = "edge-tts"
     speaker_used: str = VOICE_MAP[lang][gender]
+    tts_cost_paise: float = 0.0
     fallback_reasons: list[str] = []
 
     tts_primary = os.getenv("TTS_PRIMARY", "sarvam").strip().lower()
@@ -463,13 +483,14 @@ async def synthesize_speech_detailed(
                     spoken_text, lang, gender, speed
                 )
                 engine_name = "sarvam"
+                tts_cost_paise = compute_sarvam_tts_cost_paise(len(spoken_text), model=model_used)
             except Exception as exc:
                 reason = _format_fallback_reason("sarvam", exc)
                 fallback_reasons.append(reason)
                 logger.warning("Sarvam TTS failed: %s", reason)
         elif tier == "gemini":
             try:
-                audio_bytes, media_type = await asyncio.to_thread(
+                audio_bytes, media_type, tts_cost_paise = await asyncio.to_thread(
                     _gemini_tts_sync, spoken_text, lang, gender, speed
                 )
                 engine_name = "gemini"
@@ -485,6 +506,7 @@ async def synthesize_speech_detailed(
         engine_name = "edge"
         model_used = "edge-tts"
         speaker_used = VOICE_MAP[lang][gender]
+        tts_cost_paise = compute_edge_tts_cost_paise()
 
     synth_ms = int((time.perf_counter() - synth_t0) * 1000)
     fallback_reason = "; ".join(fallback_reasons)[:120] if fallback_reasons else None
@@ -504,6 +526,8 @@ async def synthesize_speech_detailed(
         "fallback_reason": fallback_reason,
         "norm_ms": norm_ms,
         "synth_ms": synth_ms,
+        "tts_cost_paise": tts_cost_paise,
+        "cached": False,
         "spoken_text": spoken_text,
         "model": model_used,
         "speaker": speaker_used,

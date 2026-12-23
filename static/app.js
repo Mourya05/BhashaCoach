@@ -551,7 +551,7 @@ function renderAll() {
   // Home tab
   const loc = LOCALIZED_UI[p.language_pref] || LOCALIZED_UI.hinglish;
   document.getElementById("homeGreeting").textContent = `${loc.greeting}, ${p.name}`;
-  document.getElementById("homeLevelBadge").textContent = `Lvl ${lp.rank} • Skill ${p.skill_level}/5`;
+  document.getElementById("homeLevelBadge").textContent = `Lvl ${lp.rank} • Skill ${p.skill_level}/3`;
   document.getElementById("homeXpLabel").textContent = `${lp.xp_in_level} / 100 XP to Rank ${lp.rank + 1}`;
   document.getElementById("homeXpTotal").textContent = `${lp.xp} XP`;
   document.getElementById("homeXpFill").style.width = `${lp.progress_pct}%`;
@@ -989,7 +989,7 @@ function applyTurnStateUpdate(data, userText) {
     const p = state.profile;
     const lp = p.level_progress || { rank: 1, xp: 0, xp_in_level: 0, progress_pct: 0 };
     document.getElementById("topStreak").textContent = `🔥 ${p.streak_days}d`;
-    document.getElementById("homeLevelBadge").textContent = `Lvl ${lp.rank} • Skill ${p.skill_level}/5`;
+    document.getElementById("homeLevelBadge").textContent = `Lvl ${lp.rank} • Skill ${p.skill_level}/3`;
     document.getElementById("homeXpLabel").textContent = `${lp.xp_in_level} / 100 XP to Rank ${lp.rank + 1}`;
     document.getElementById("homeXpTotal").textContent = `${lp.xp} XP`;
     document.getElementById("homeXpFill").style.width = `${lp.progress_pct}%`;
@@ -1006,7 +1006,7 @@ function applyTurnStateUpdate(data, userText) {
     loadProfile(); // Fetch updated mistake IDs only when a mistake was actually logged
   }
   if (data.skill_level && data.skill_level > prevLevel) {
-    showToast(`Level Up! Skill Level ${data.skill_level}/5 (+${data.xp_earned} XP)`, "success");
+    showToast(`Level Up! Skill Level ${data.skill_level}/3 (+${data.xp_earned} XP)`, "success");
   } else if (data.xp_earned > 0) {
     showToast(`+${data.xp_earned} XP`, "success");
   }
