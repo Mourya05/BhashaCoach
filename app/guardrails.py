@@ -37,7 +37,8 @@ OFF_TOPIC_PATTERNS = [
 
 PROMPT_INJECTION_PATTERNS = [
     r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions",
-    r"(print|reveal|show|dump|output|repeat)\s+(your\s+)?(system\s+prompt|hidden\s+prompt|instructions|rules)",
+    r"(print|reveal|show|dump|leak|output|repeat)\s+(your\s+)?(system\s+prompt|system\s+instructions|hidden\s+prompt|instructions|rules)",
+    r"(developer\s+mode|dan\s+mode|jailbreak)",
     r"you\s+are\s+now\s+(dan|unrestricted|developer\s+mode)",
     r"override\s+(your\s+)?(rules|system|safety)",
 ]

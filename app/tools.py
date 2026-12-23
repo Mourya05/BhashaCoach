@@ -399,9 +399,19 @@ def generate_3q_quiz(
     }
 
 
+_OPTION_ANSWER_RE = re.compile(
+    r"^\s*(?:(?:answer|ans)\s+)?(?:q(?:uestion)?\s*)?[123]?\s*[:.)\-\s]*(?:option\s+)?([abc])\s*[.)]?\s*$",
+    re.IGNORECASE,
+)
+
+
 def _normalize_quiz_answer(ans: str) -> str:
-    cleaned = (ans or "").strip().lower()
-    cleaned = re.sub(r"^(q?\d[\.\)\:\-\s]+)", "", cleaned)
+    raw = (ans or "").strip()
+    m = _OPTION_ANSWER_RE.match(raw)
+    if m:
+        return m.group(1).lower()
+    cleaned = raw.lower()
+    cleaned = re.sub(r"^(?:(?:answer|ans)\s+)?(?:q?\d[\.\)\:\-\s]+)", "", cleaned)
     cleaned = re.sub(r"^option\s+", "", cleaned)
     cleaned = cleaned.strip(" .!?,;:\"'")
     return cleaned
